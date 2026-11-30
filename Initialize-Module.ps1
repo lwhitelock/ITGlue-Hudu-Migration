@@ -40,6 +40,9 @@ if (-not ($IsWindows -and [Environment]::OSVersion.Version -ge [version]'10.0.10
 }
 try {Set-StrictMode -Off} catch {}
 . $PSScriptRoot\Private\Initialize-MigrationSettings.ps1
+. $PSScriptRoot\Public\Normalize-ITGlueAPIKey.ps1
+. $PSScriptRoot\Public\Resolve-ITGlueApiRegion.ps1
+. $PSScriptRoot\Public\Resolve-ITGlueTenantUrl.ps1
 # Dot-sourcing keeps these variables in the caller's scope. Never search parent
 # scopes or use a process-wide registry to discover another invocation's run.
 $previousMigrationRun = Get-Variable -Name ITGlueHuduMigrationRun -Scope Local -ValueOnly -ErrorAction Ignore
@@ -81,11 +84,7 @@ function CollectAndSaveSettings {
     Write-Host "Settings- URLs:" -ForegroundColor Yellow
     $settings.HuduBaseDomain = $settings.HuduBaseDomain ?? 
         $((Read-Host -Prompt 'Set the base domain of your Hudu instance (e.g https://myinstance.huducloud.com)') -replace '[\\/]+$', '') -replace '^(?!https://)', 'https://'
-    $settings.ITGURL = $settings.ITGURL ?? 
-        $((Read-Host -Prompt 'Set the domain of your ITGlue instance (e.g https://your-company.itglue.com)') -replace '[\\/]+$', '') -replace '^(?!https://)', 'https://'
-    $settings.ITGAPIEndpoint = $settings.ITGAPIEndpoint ?? 
-        $(Select-ObjectFromList -objects @("https://api.itglue.com", "https://api.eu.itglue.com", "https://api.au.itglue.com") -message "Select ITGlue API Endpoint for your instance/region")
-    $instance = $settings.ITGURL.replace('https://','')
+    # Missing IT Glue URLs are resolved after the API key is available.
 
     # 2. User-Entry- Secrets
     Write-Host "Settings- Secrets:" -ForegroundColor Yellow
@@ -95,6 +94,7 @@ function CollectAndSaveSettings {
     $ITGKey = if ($settings.ITGKey) {
         try { ConvertSecureStringToPlainText ($settings.ITGKey | ConvertTo-SecureString) } catch { '' }
     } else { $ITGKey ?? '' }
+    $ITGKey = Normalize-ITGlueAPIKey -ApiKey $ITGKey
     while ($HuduAPIKey.Length -ne 24) {
         $HuduAPIKey = (Read-Host -Prompt "Get a Hudu API Key from $($settings.HuduBaseDomain)/admin/api_keys").Trim()
         if ($HuduAPIKey.Length -ne 24) {
@@ -102,9 +102,9 @@ function CollectAndSaveSettings {
         }
     }
     while ($ITGKey.Length -notin 100..105) {
-        $ITGKey = (Read-Host -Prompt 'Enter your ITGlue API Key (must have password access). Should be 101-104 characters.').Trim()
-        if ($ITGKey.Length -notin 101..105) {
-            Write-Host "This doesn't seem to be a valid ITGlue API key. It is $($ITGKey.Length) characters long, but should be 101-104." -ForegroundColor Red
+        $ITGKey = Normalize-ITGlueAPIKey -ApiKey (Read-Host -Prompt 'Enter your ITGlue API Key (must have password access). Should be 100-105 characters.')
+        if ($ITGKey.Length -notin 100..105) {
+            Write-Host "This doesn't seem to be a valid ITGlue API key. It is $($ITGKey.Length) characters long, but should be 100-105." -ForegroundColor Red
         }
     }
     $settings.ITGKey = ConvertTo-SecureString -String $ITGKey -AsPlainText -Force | ConvertFrom-SecureString
@@ -236,6 +236,7 @@ if ($InitType -eq 'Full') {
         $settings.HuduAPIKey = ConvertTo-SecureString $HuduAPIKey -AsPlainText -Force | ConvertFrom-SecureString
     }
     if (-not $settings.ITGKey -and $ITGKey) {
+        $ITGKey = Normalize-ITGlueAPIKey -ApiKey $ITGKey
         $settings.ITGKey = ConvertTo-SecureString $ITGKey -AsPlainText -Force | ConvertFrom-SecureString
     }
     UpdateSavedSettings $settings
@@ -262,42 +263,65 @@ $HuduBaseDomain = $environmentSettings.HuduBaseDomain
 $ITGAPIEndpoint = @(
     $environmentSettings.ITGAPIEndpoint
     $settings.ITGAPIEndpoint
-    $ITGAPIEndpoint
 ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
-if ([string]::isNullOrWhiteSpace($ITGAPIEndpoint)){
-    $ITGAPIEndpoint = $(Select-ObjectFromList -objects @("https://api.itglue.com", "https://api.eu.itglue.com", "https://api.au.itglue.com") -message "Select ITGlue API Endpoint for your instance/region")
-}
-$ITGAPIEndpoint = $ITGAPIEndpoint.Trim() -replace '[\\/]+$', ''
-$settings.ITGAPIEndpoint = $ITGAPIEndpoint
-if ($environmentSettings) {
-    $savedITGAPIEndpoint = if ($environmentSettings -is [hashtable]) {
-        $environmentSettings['ITGAPIEndpoint']
-    } else {
-        $environmentSettings.ITGAPIEndpoint
-    }
+if ([string]::IsNullOrWhiteSpace($ITGAPIEndpoint)) { $ITGAPIEndpoint = '' }
+else { $ITGAPIEndpoint = $ITGAPIEndpoint.Trim() -replace '[\\/]+$', '' }
 
-    if ($savedITGAPIEndpoint -ne $ITGAPIEndpoint) {
-        if ($environmentSettings -is [hashtable]) {
-            $environmentSettings['ITGAPIEndpoint'] = $ITGAPIEndpoint
-        } else {
-            $environmentSettings | Add-Member -MemberType NoteProperty -Name ITGAPIEndpoint -Value $ITGAPIEndpoint -Force
-        }
-        UpdateSavedSettings -newSettings $environmentSettings
-    }
-}
-
+$itgKeyNeedsSaving = $false
 try {
     $ITGKey = ConvertSecureStringToPlainText -SecureString ($environmentSettings.ITGKey|ConvertTo-SecureString)
 }
 catch {
     Write-Host "Your ITG API Key is not readable!!!" -ForegroundColor Yellow
     $ITGKey = Read-Host 'Enter your ITGlue API Key. MAKE SURE TO USE AN API KEY WITH PASSWORD ACCESS'
+    $itgKeyNeedsSaving = $true
+}
+$normalizedITGKey = Normalize-ITGlueAPIKey -ApiKey $ITGKey
+if ($itgKeyNeedsSaving -or $normalizedITGKey -cne $ITGKey) {
+    $ITGKey = $normalizedITGKey
     $environmentSettings.ITGKey = ConvertTo-SecureString -String $ITGKey -AsPlainText -Force | ConvertFrom-SecureString
     UpdateSavedSettings -newSettings $environmentSettings
+}
+$settings.ITGKey = $environmentSettings.ITGKey
+
+# Confirm the region before starting exports or initializing ITGlueAPI globals.
+$itgRegionCheck = Resolve-ITGlueApiRegion -ITGlueBaseUrl $ITGAPIEndpoint `
+    -ITGlueApiKey (ConvertTo-SecureString $ITGKey -AsPlainText -Force)
+if (-not $itgRegionCheck.Success) { throw $itgRegionCheck.Message }
+$suppliedITGAPIEndpoint = $ITGAPIEndpoint
+$ITGAPIEndpoint = $itgRegionCheck.BaseUrl
+$settings.ITGAPIEndpoint = $ITGAPIEndpoint
+if ($environmentSettings.ITGAPIEndpoint -ne $ITGAPIEndpoint) {
+    $environmentSettings | Add-Member -MemberType NoteProperty -Name ITGAPIEndpoint -Value $ITGAPIEndpoint -Force
+    UpdateSavedSettings -newSettings $environmentSettings
+}
+if ([string]::IsNullOrWhiteSpace($suppliedITGAPIEndpoint)) {
+    Write-Host "Detected IT Glue API endpoint: $ITGAPIEndpoint. Saved it for this migration." -ForegroundColor Cyan
+} elseif ($itgRegionCheck.RegionChanged) {
+    Write-Host "The supplied IT Glue API region was incorrect. Automatically updated ITGAPIEndpoint to $ITGAPIEndpoint and saved it for this migration." -ForegroundColor Yellow
 }
 
 #Enter your primary IT Glue internal URL
 $ITGURL = $environmentSettings.ITGURL
+if ([string]::IsNullOrWhiteSpace($ITGURL)) {
+    $tenantUrlCheck = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $ITGAPIEndpoint `
+        -ITGlueApiKey (ConvertTo-SecureString $ITGKey -AsPlainText -Force)
+    if ($tenantUrlCheck.Success) {
+        $ITGURL = $tenantUrlCheck.Url
+        Write-Host "Detected IT Glue tenant URL: $ITGURL" -ForegroundColor Cyan
+    } else {
+        Write-Warning $tenantUrlCheck.Message
+        if ($true -eq $NonInteractive -or $true -eq $environmentSettings.NonInteractive) {
+            throw 'IT Glue tenant URL discovery was unavailable. Set settings.ITGURL before running noninteractively.'
+        }
+        $ITGURL = Read-Host -Prompt 'Set the domain of your ITGlue instance (e.g https://your-company.itglue.com)'
+        if ([string]::IsNullOrWhiteSpace($ITGURL)) { throw 'IT Glue tenant URL is required when automatic discovery is unavailable.' }
+        $ITGURL = ($ITGURL.Trim() -replace '[\\/]+$', '') -replace '^(?!https://)', 'https://'
+    }
+    $settings.ITGURL = $ITGURL
+    $environmentSettings | Add-Member -MemberType NoteProperty -Name ITGURL -Value $ITGURL -Force
+    UpdateSavedSettings -newSettings $environmentSettings
+}
 
 # IT Glue Internal Company Name
 $InternalCompany = $environmentSettings.InternalCompany

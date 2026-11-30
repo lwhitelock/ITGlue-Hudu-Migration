@@ -6,8 +6,8 @@ $debugFolder = $null # Example: 'C:\Migrations\debug-acme'
 $InitType = "full"
 $settings = @{
     HuduBaseDomain          = "https://changeme.huducloud.com" # Note- Keep this URL Format. No trailing slashes, please
-    ITGURL                  = "https://changeme.itglue.com"    # Note- Keep this URL Format. No trailing slashes, please
-    ITGAPIEndpoint          = "https://api.itglue.com"         # Note- Keep this URL Format. No trailing slashes, please
+    ITGURL                  = $null    # Auto-detect from contact/location resource-url, or supply your tenant URL without a trailing slash. e.g. "https://changeme.itglue.com"
+    ITGAPIEndpoint          = $null    # leave as $null to auto-detect, otherwise Keep this URL Format. No trailing slashes, please e.g. "https://api.itglue.com"
     InternalCompany         = "changeme inc."
     ITGlueExportPath        = "c:\tmp\export" # Absolute path to extracted export, or desired export location for automatic download/extract
 

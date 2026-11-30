@@ -93,9 +93,49 @@ function Get-ITGlueApiExceptionStatusCode {
         $(if ($ErrorRecord.Exception.InnerException) { $ErrorRecord.Exception.InnerException.Message })
         $(if ($ErrorRecord.ErrorDetails) { $ErrorRecord.ErrorDetails.Message })
     ) -join ' '
+    # ITGlueAPI may retain only a JSON body or status message after Write-Error.
+    if ($errorText -match '"status"\s*:\s*"?([45]\d{2})\b') { return [int]$Matches[1] }
+    if ($errorText -match '(?i)\b(?:HTTP\s+|status code[^\d]*)([45]\d{2})\b') { return [int]$Matches[1] }
+    if ($ErrorRecord.Exception.Message.Trim() -eq 'Forbidden' -or
+        ($ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message.Trim() -eq 'Forbidden')) { return 403 }
     if ($errorText -match '\b429\b') { return 429 }
 
     return $null
+}
+
+function ConvertFrom-ITGlueWebResponseJson {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Response,
+        [switch]$AsHashtable
+    )
+
+    # Invoke-WebRequest can expose application/vnd.api+json as byte[]. Piping
+    # those bytes to ConvertFrom-Json parses each byte as a separate number.
+    $json = if ($Response.Content -is [byte[]]) {
+        [Text.Encoding]::UTF8.GetString($Response.Content)
+    } else { [string]$Response.Content }
+    if ([string]::IsNullOrWhiteSpace($json)) { throw 'IT Glue returned an empty JSON response.' }
+    try {
+        $body = ConvertFrom-Json -InputObject $json.TrimStart([char]0xFEFF) -AsHashtable:$AsHashtable -NoEnumerate -Depth 20 -ErrorAction Stop
+    } catch {
+        throw 'IT Glue returned a response that could not be read as JSON.'
+    }
+    return ,$body
+}
+
+function Get-ITGlueApiAccessFailureMessage {
+    param([Nullable[int]]$StatusCode, [string]$BaseUrl, [string]$ErrorMessage)
+
+    switch ($StatusCode) {
+        401 {
+            return "IT Glue rejected the request at $BaseUrl with HTTP 401 (Unauthorized). You likely supplied an incorrect IT Glue API region in settings.ITGAPIEndpoint. The regional endpoints are North America: https://api.itglue.com; Europe: https://api.eu.itglue.com; Australia: https://api.au.itglue.com. A paused, invalid, or revoked API key can also cause a 401. Password Access could not be checked."
+        }
+        403 {
+            return "IT Glue denied the request at $BaseUrl with HTTP 403 (Forbidden). Please sign in to the IT Glue web app as an administrator and check IP Access Control. Allow this migration machine's public outbound IP address, including any VPN or proxy egress. Also check the API key's permissions. Password Access could not be checked."
+        }
+        default { return "Failed to verify IT Glue password value access: $ErrorMessage" }
+    }
 }
 
 function Get-ITGlueRetryAfterSeconds {

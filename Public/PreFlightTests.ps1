@@ -1,6 +1,4 @@
-if (-not (Get-Command -Name Get-ITGluePasswordsWithRetry -ErrorAction SilentlyContinue)) {
-    . (Join-Path $PSScriptRoot 'Get-ITGluePasswordWithRetry.ps1')
-}
+. (Join-Path $PSScriptRoot 'Get-ITGluePasswordWithRetry.ps1')
 
 function Test-HuduAPIKeyScope {
     [CmdletBinding()]
@@ -158,7 +156,7 @@ function Test-ITGlueAPIKeyPasswordScope {
                 $listBody = if ([string]::IsNullOrWhiteSpace($listResponse.Content)) {
                     $null
                 } else {
-                    $listResponse.Content | ConvertFrom-Json -Depth 20 -ErrorAction Stop
+                    ConvertFrom-ITGlueWebResponseJson -Response $listResponse
                 }
             }
 
@@ -220,7 +218,7 @@ function Test-ITGlueAPIKeyPasswordScope {
             $showBody = if ([string]::IsNullOrWhiteSpace($showResponse.Content)) {
                 $null
             } else {
-                $showResponse.Content | ConvertFrom-Json -Depth 20 -ErrorAction Stop
+                ConvertFrom-ITGlueWebResponseJson -Response $showResponse
             }
         }
 
@@ -240,9 +238,9 @@ function Test-ITGlueAPIKeyPasswordScope {
         $message = if ($hasPasswordValueAccess) {
             "IT Glue API key can read password values from the Passwords API."
         } elseif ($showStatusCode -eq 401) {
-            "IT Glue rejected the password details request with 401 Unauthorized."
+            Get-ITGlueApiAccessFailureMessage -StatusCode 401 -BaseUrl $resolvedBaseUrl
         } elseif ($showStatusCode -eq 403) {
-            "IT Glue rejected the password details request with 403 Forbidden."
+            Get-ITGlueApiAccessFailureMessage -StatusCode 403 -BaseUrl $resolvedBaseUrl
         } elseif ($showStatusCode -ge 200 -and $showStatusCode -lt 300) {
             "IT Glue returned the password record, but not the password value. This usually means the API key can list password metadata but does not have Password Access enabled."
         } else {
@@ -251,7 +249,7 @@ function Test-ITGlueAPIKeyPasswordScope {
 
         $result = [pscustomobject]@{
             Success       = $hasPasswordValueAccess
-            Determined    = $true
+            Determined    = $showStatusCode -ge 200 -and $showStatusCode -lt 300
             StatusCode    = $showStatusCode
             ListUri       = $listUri
             ShowUri       = $showUri
@@ -271,6 +269,7 @@ function Test-ITGlueAPIKeyPasswordScope {
             ResponseBody  = $_
         }
         $result.StatusCode = Get-ITGlueApiExceptionStatusCode -ErrorRecord $_
+        $result.Message = Get-ITGlueApiAccessFailureMessage -StatusCode $result.StatusCode -BaseUrl $resolvedBaseUrl -ErrorMessage $_.Exception.Message
     }
 
     if (-not $result.Success) {

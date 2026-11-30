@@ -78,6 +78,10 @@ for currency overrides, manual-review behavior, and HuduAPI module recommendatio
 
 Note- since CName-pointed itglue custom domains are now-discuraged, if you are using a custom domain for your ITglue instance, be sure to use that for your itglue url when asked or filling out environment variables in GUI or file.
 
+Both `ITGAPIEndpoint` and `ITGURL` can be omitted, set to `$null`, or left blank. Initialization validates the API region through organizations, then derives the tenant URL from a contact's `attributes.resource-url`, keeping only the scheme and host. If contacts are unavailable or provide no usable resource URL, locations are checked next. Resolved settings are saved before starting exports. A supplied tenant URL is preserved. If neither contacts nor locations provide a usable resource URL, interactive runs ask for the tenant URL; unattended runs require `ITGURL` to be supplied.
+
+If a supplied API region returns **401** or an unusable response, the script checks the other official regions (North America, Europe, and Australia) and saves an endpoint that accepts your key. If every region rejects the key, verify that the key is correct and active. A **403** in the first region checked stops with IP Access Control guidance. If no region can be validated, the error identifies the attempted endpoints and their responses. Authentication and region validation failures are reported separately from missing Password Access.
+
 # Prerequisites -  ***Hudu Instance***
 
 It's recommended to have a fresh Hudu install with no integrations setup. You'll want to sync things like companies and contacts from your PSA and configurations from your RMM **after** the migration is completed. Don’t setup any custom Asset Layouts and let the migration create the initial assets.
@@ -152,6 +156,8 @@ Manual export still works as a legacy fallback. See [Addendum - Manual Export Le
 1. Log into ITGlue as a Super Admin, navigate to the Admin center, and click the "API keys" tab at the top.
 2. You want to create a new key (+) and be sure to check off "Password Access"
 3. Store the API key in a safe place as ITGlue will only show you the key once. 
+
+Initialization automatically removes copy/paste artifacts from ITGlue keys, including whitespace, line breaks, zero-width characters, and copied quotes. `Normalize-ITGlueAPIKey` preserves ASCII letters, digits, `.`, `_`, and `-`, and warns with only the number of characters removed. Keys loaded from saved settings are also cleaned and saved encrypted in the active run's settings. Cleanup cannot repair an incorrect or revoked key; verify the API endpoint matches your ITGlue region if authentication still fails.
 
 <img width="750" alt="IT_Glue_Migration_Guide" src="https://github.com/user-attachments/assets/f1f4868a-760f-46e2-ac94-cabf08146991" />
 
