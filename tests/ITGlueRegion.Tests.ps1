@@ -20,7 +20,13 @@ $script:passwordFailure = ''
 $script:passwordAttributes = [pscustomobject]@{name='Synthetic record'}
 $script:regionStatuses = @{}
 $script:malformedRegionResponse = $false
+$script:binaryResponseContent = $true
+$script:regionResponseBodies = @{}
 $script:organizationData = @()
+$script:contactData = @()
+$script:contactStatus = 200
+$script:locationData = @()
+$script:locationStatus = 200
 function Get-ITGlueBaseURI { return 'https://api.eu.itglue.com' }
 function Get-ITGlueAPIKey { return $fakeKey }
 function Get-ITGluePasswords {
@@ -50,7 +56,21 @@ function Invoke-WebRequest {
     if (-not $script:regionStatuses.ContainsKey($origin)) { throw "Unexpected endpoint: $origin" }
     $statusCode = $script:regionStatuses[$origin]
     if ($statusCode -ne 200) { throw "HTTP $statusCode" }
-    return @{StatusCode=200;Content=$(if ($script:malformedRegionResponse) { '{"unexpected":true}' } else { @{data=@($script:organizationData)} | ConvertTo-Json -Depth 20 -Compress })}
+    if (([uri]$Uri).AbsolutePath -eq '/contacts') {
+        if ($script:contactStatus -ne 200) { throw "HTTP $script:contactStatus" }
+        $json = @{data=@($script:contactData)} | ConvertTo-Json -Depth 20 -Compress
+    } elseif (([uri]$Uri).AbsolutePath -eq '/locations') {
+        if ($script:locationStatus -ne 200) { throw "HTTP $script:locationStatus" }
+        $json = @{data=@($script:locationData)} | ConvertTo-Json -Depth 20 -Compress
+    } elseif ($script:regionResponseBodies.ContainsKey($origin)) {
+        $json = $script:regionResponseBodies[$origin]
+    } else {
+        $json = if ($script:malformedRegionResponse) { '{"unexpected":true}' } else { @{data=@($script:organizationData)} | ConvertTo-Json -Depth 20 -Compress }
+    }
+    $content = $json
+    if ($script:binaryResponseContent) { $content = [Text.Encoding]::UTF8.GetBytes($json) }
+    return @{StatusCode=200;Content=$content}
+
 }
 
 try {
@@ -95,7 +115,7 @@ try {
     Assert-Region ($result.Message -match 'every checked region' -and $result.Message -match 'active') 'An invalid key was reported only as the wrong region.'
     $result = Resolve-ITGlueApiRegion -ITGlueApiKey $fakeKey
     Assert-Region (-not $result.Success -and -not $result.RegionChanged -and $result.Attempts.Count -eq 3 -and [string]::IsNullOrWhiteSpace($result.BaseUrl)) 'An invalid key filled a missing endpoint with an unverified region.'
-    foreach ($statusCode in @(403, 404)) {
+    foreach ($statusCode in @(403)) {
         $script:regionStatuses[$regions[0]] = $statusCode
         $script:requests.Clear()
         $result = Resolve-ITGlueApiRegion -ITGlueBaseUrl $regions[0] -ITGlueApiKey $fakeKey
@@ -117,30 +137,97 @@ try {
 
     $script:malformedRegionResponse = $false
     $script:regionStatuses[$regions[1]] = 200
-    foreach ($field in @('resource-url','resource_url','url','root-url')) {
-        $organization = @{id=1;attributes=@{}}
-        if ($field -eq 'root-url') { $organization.url = 'https://express-it.eu.itglue.com/1/overview?test=1' }
-        else { $organization.attributes[$field] = 'https://express-it.eu.itglue.com/1/overview?test=1' }
-        foreach ($record in @($organization, [pscustomobject]$organization)) {
-            $script:requests.Clear()
-            $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey -Organizations @($record)
-            Assert-Region ($urlResult.Success -and $urlResult.Url -eq 'https://express-it.eu.itglue.com') "Tenant URL was not extracted from $field."
-            Assert-Region ($script:requests.Count -eq 0) 'Tenant discovery did not reuse supplied organization data.'
-        }
+    foreach ($field in @('resource-url', 'resource_url')) {
+        $script:contactData = @(@{id=1;attributes=@{$field='https://tenant.itglue.com/91794/contacts/389362?test=1'}})
+        $script:requests.Clear()
+        $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey
+        Assert-Region ($urlResult.Success -and $urlResult.Url -eq 'https://tenant.itglue.com') "Tenant URL was not extracted from a contact's $field."
+        Assert-Region ($script:requests.Count -eq 1 -and $script:requests[0] -like '*/contacts?*size*=10') 'Tenant URL discovery did not read the contacts endpoint.'
+        Assert-Region ($urlResult.Message -match 'contact') 'Tenant discovery still claims the URL came from organizations.'
     }
-    $script:organizationData = @(@{attributes=@{name='No URL'}}, @{attributes=@{'resource-url'='https://custom.example.test:8443/organizations/2'}})
+    $script:contactData = @(@{attributes=@{name='No URL'}}, @{attributes=@{'resource-url'='https://custom.example.test:8443/12/contacts/34'}})
+    $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey
+    Assert-Region ($urlResult.Success -and $urlResult.Url -eq 'https://custom.example.test:8443') 'Contact sampling did not preserve a custom domain and port.'
+    $script:contactData = @()
+    $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey
+    Assert-Region (-not $urlResult.Success -and $urlResult.Message -match 'settings.ITGURL') 'An account without accessible contacts lacked manual URL guidance.'
+    foreach ($badUrl in @('not-a-url', 'javascript:alert(1)', 'http://tenant.example.test', 'https://user:password@tenant.example.test')) {
+        $script:contactData = @(@{attributes=@{'resource-url'=$badUrl}})
+        $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey
+        Assert-Region (-not $urlResult.Success -and $null -eq $urlResult.Url) 'An unusable contact resource URL was accepted.'
+    }
+    $script:contactData = @(@{attributes=@{url='https://customer.example.test';website='https://customer.example.test'}})
+    $script:organizationData = @(@{attributes=@{'resource-url'='https://organization.example.test/12'}})
+    $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey
+    Assert-Region (-not $urlResult.Success) 'Tenant discovery relied on organization data or a contact website.'
+    $script:contactStatus = 403
+    $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey
+    Assert-Region (-not $urlResult.Success -and $urlResult.Message -match 'settings.ITGURL') 'A denied contacts request lacked manual URL guidance.'
+
+    $script:contactStatus = 200
+    $script:contactData = @()
+    foreach ($field in @('resource-url','resource_url')) {
+        $script:locationData = @(@{attributes=@{name='No URL'}}, @{attributes=@{$field='https://fallback.eu.itglue.com/12/locations/34?test=1'}})
+        $script:requests.Clear()
+        $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey
+        Assert-Region ($urlResult.Success -and $urlResult.Url -eq 'https://fallback.eu.itglue.com' -and $urlResult.Message -match 'location') "A location's $field did not supply the fallback tenant URL."
+        Assert-Region ($script:requests.Count -eq 2 -and $script:requests[0] -like '*/contacts?*' -and $script:requests[1] -like '*/locations?*size*=10') 'Discovery did not try contacts before locations.'
+    }
+    $script:contactStatus = 403
+    $warnings = @()
+    $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey -WarningVariable warnings -WarningAction SilentlyContinue
+    Assert-Region ($urlResult.Success -and $warnings.Count -eq 0 -and $urlResult.Message -match 'location') 'A denied contacts request prevented location discovery or emitted an unnecessary warning.'
+    $script:contactStatus = 200
+    $script:contactData = @(@{attributes=@{'resource-url'='https://preferred.itglue.com/12/contacts/34'}})
     $script:requests.Clear()
     $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey
-    Assert-Region ($urlResult.Success -and $urlResult.Url -eq 'https://custom.example.test:8443' -and $script:requests.Count -eq 1) 'A larger organization sample did not yield the custom tenant URL.'
-    Assert-Region ($script:requests[0] -like '*/organizations?*size*=10') 'Tenant discovery fetched a resource URL instead of organization data.'
-    $script:organizationData = @()
-    foreach ($badUrl in @('not-a-url', 'javascript:alert(1)', 'http://tenant.example.test', 'https://user:password@tenant.example.test')) {
-        $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey -Organizations @(@{attributes=@{url=$badUrl}})
-        Assert-Region (-not $urlResult.Success -and $null -eq $urlResult.Url -and $urlResult.Message -match 'settings.ITGURL') 'An unusable tenant URL was accepted or lacked manual setup guidance.'
-    }
-    $script:organizationData = @(@{attributes=@{logo='https://cdn.example.test/logo.png';website='https://customer.example.test'}})
+    Assert-Region ($urlResult.Url -eq 'https://preferred.itglue.com' -and $script:requests.Count -eq 1) 'Locations overrode a usable contact URL or were queried unnecessarily.'
+    $script:contactData = @()
+    $script:locationData = @(@{attributes=@{url='https://customer.example.test';website='https://customer.example.test'}})
     $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey
-    Assert-Region (-not $urlResult.Success) 'An unrelated organization website or logo was accepted as the tenant.'
+    Assert-Region (-not $urlResult.Success -and $urlResult.Message -match 'contact or location') 'An ordinary location website was used as the tenant or the failure omitted the fallback.'
+    $script:contactStatus = 403
+    $script:locationStatus = 404
+    $urlResult = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $regions[1] -ITGlueApiKey $fakeKey
+    Assert-Region (-not $urlResult.Success -and $urlResult.Message -match 'contacts:.*403' -and $urlResult.Message -match 'locations:.*404' -and $urlResult.Message -match 'settings.ITGURL') 'Failed discovery did not retain the errors from both endpoints and manual URL guidance.'
+
+    # Real application/vnd.api+json responses can be byte[]; earlier mocks
+    # used strings and missed the byte-by-byte JSON parsing failure.
+    foreach ($binary in @($true, $false)) {
+        $json = '{"data":[{"id":"1","attributes":{"name":"Synthetic café"}}]}'
+        $content = $json
+        if ($binary) { $content = [Text.Encoding]::UTF8.GetBytes([string][char]0xFEFF + $json) }
+        $decoded = ConvertFrom-ITGlueWebResponseJson -Response @{Content=$content} -AsHashtable
+        Assert-Region ($decoded -is [Collections.IDictionary] -and $decoded['data'][0]['attributes']['name'] -ceq 'Synthetic café') 'Response decoding lost the JSON object or UTF-8 characters.'
+        $decoded = ConvertFrom-ITGlueWebResponseJson -Response @{Content=$content}
+        Assert-Region ($decoded.data[0].attributes.name -ceq 'Synthetic café') 'Response decoding changed the default object format.'
+        $script:binaryResponseContent = $binary
+        $script:regionStatuses[$regions[0]] = 200
+        $script:regionStatuses[$regions[1]] = 200
+        $script:regionStatuses[$regions[2]] = 200
+        $script:regionResponseBodies.Clear()
+        $script:regionResponseBodies[$regions[0]] = '{"unexpected":true}'
+        $script:requests.Clear()
+        $result = Resolve-ITGlueApiRegion -ITGlueApiKey $fakeKey
+        Assert-Region ($result.Success -and $result.BaseUrl -eq $regions[1] -and $result.Attempts.Count -eq 2) 'A malformed first region response stopped automatic detection early.'
+        Assert-Region ($result.Attempts[0].StatusCode -eq 200 -and $result.Attempts[0].Outcome -eq 'InvalidResponse') 'A malformed response lost its HTTP status or failure type.'
+    }
+    $script:binaryResponseContent = $true
+    foreach ($invalidBody in @('<html>Filtered response</html>', '{"data":"unexpected"}', '[{"data":[]}]', '')) {
+        $script:regionResponseBodies[$regions[0]] = $invalidBody
+        $result = Resolve-ITGlueApiRegion -ITGlueBaseUrl $regions[0] -ITGlueApiKey $fakeKey
+        Assert-Region ($result.Success -and $result.BaseUrl -eq $regions[1]) 'A non-JSON, empty, or unexpected response prevented checking another region.'
+    }
+    $script:regionResponseBodies.Clear()
+    $script:regionStatuses[$regions[0]] = 404
+    $result = Resolve-ITGlueApiRegion -ITGlueApiKey $fakeKey
+    Assert-Region ($result.Success -and $result.BaseUrl -eq $regions[1]) 'A 404 in the first region stopped discovery early.'
+    $script:regionStatuses[$regions[0]] = 200
+    $script:malformedRegionResponse = $true
+    $result = Resolve-ITGlueApiRegion -ITGlueApiKey $fakeKey
+    Assert-Region (-not $result.Success -and $result.Attempts.Count -eq 3 -and $result.FailureReason -eq 'InvalidResponse') 'All-invalid responses did not exhaust the regions or retain the cause.'
+    Assert-Region ($result.Message -match 'API region' -and $result.Message -notmatch 'password value access') 'Region validation failure was still labeled as a password-value failure.'
+    foreach ($region in $regions) { Assert-Region ($result.Message -match [regex]::Escape($region)) 'Region failure did not identify every attempted endpoint.' }
 
     # Execute the actual migration failure summary, stopping before its exit.
     $tokens=$null; $parseErrors=$null

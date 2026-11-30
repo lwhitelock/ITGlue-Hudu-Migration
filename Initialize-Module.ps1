@@ -305,7 +305,7 @@ if ([string]::IsNullOrWhiteSpace($suppliedITGAPIEndpoint)) {
 $ITGURL = $environmentSettings.ITGURL
 if ([string]::IsNullOrWhiteSpace($ITGURL)) {
     $tenantUrlCheck = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $ITGAPIEndpoint `
-        -ITGlueApiKey (ConvertTo-SecureString $ITGKey -AsPlainText -Force) -Organizations $itgRegionCheck.Organizations
+        -ITGlueApiKey (ConvertTo-SecureString $ITGKey -AsPlainText -Force)
     if ($tenantUrlCheck.Success) {
         $ITGURL = $tenantUrlCheck.Url
         Write-Host "Detected IT Glue tenant URL: $ITGURL" -ForegroundColor Cyan

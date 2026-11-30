@@ -103,6 +103,27 @@ function Get-ITGlueApiExceptionStatusCode {
     return $null
 }
 
+function ConvertFrom-ITGlueWebResponseJson {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Response,
+        [switch]$AsHashtable
+    )
+
+    # Invoke-WebRequest can expose application/vnd.api+json as byte[]. Piping
+    # those bytes to ConvertFrom-Json parses each byte as a separate number.
+    $json = if ($Response.Content -is [byte[]]) {
+        [Text.Encoding]::UTF8.GetString($Response.Content)
+    } else { [string]$Response.Content }
+    if ([string]::IsNullOrWhiteSpace($json)) { throw 'IT Glue returned an empty JSON response.' }
+    try {
+        $body = ConvertFrom-Json -InputObject $json.TrimStart([char]0xFEFF) -AsHashtable:$AsHashtable -NoEnumerate -Depth 20 -ErrorAction Stop
+    } catch {
+        throw 'IT Glue returned a response that could not be read as JSON.'
+    }
+    return ,$body
+}
+
 function Get-ITGlueApiAccessFailureMessage {
     param([Nullable[int]]$StatusCode, [string]$BaseUrl, [string]$ErrorMessage)
 

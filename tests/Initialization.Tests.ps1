@@ -31,6 +31,8 @@ function Invoke-InitializationScenario {
         [switch]$MissingRegion,
         [switch]$MissingTenantUrl,
         [switch]$TenantUrlUnavailable,
+        [switch]$UseLocationFallback,
+        [switch]$UnexpectedFirstRegionResponse,
         [switch]$ReturnRunContext,
         [switch]$PassThru
     )
@@ -78,8 +80,11 @@ function Invoke-InitializationScenario {
     $expectedITGUrl = $fixture.ITGURL
     $script:tenantUrlForDiscovery = $expectedITGUrl
     $script:tenantUrlUnavailable = [bool]$TenantUrlUnavailable
+    $script:useLocationFallback = [bool]$UseLocationFallback
+    $script:unexpectedFirstRegionResponse = [bool]$UnexpectedFirstRegionResponse
     $script:manualITGlueUrlPrompts = 0
     $script:tenantUrlSampleCalls = 0
+    $script:locationUrlSampleCalls = 0
     $script:workingITGlueRegion = $expectedAPIEndpoint
     $script:regionVerificationCalls = 0
     if ($IncorrectRegion) { $fixture.ITGAPIEndpoint = 'https://api.itglue.com' }
@@ -184,6 +189,10 @@ function Invoke-InitializationScenario {
     }
     if ($EntryPoint -in @('environment.ps1', 'gui-environment.ps1')) {
         $example = Get-Content -LiteralPath (Join-Path $repoRoot 'environ.example') -Raw
+        # Set deterministic launcher values even when the template defaults
+        # are null; missing-value discovery is covered in separate scenarios.
+        $example = $example.Replace('ITGURL                  = $null', ('ITGURL                  = "' + $expectedITGUrl + '"'))
+        $example = $example.Replace('ITGAPIEndpoint          = $null', ('ITGAPIEndpoint          = "' + $expectedAPIEndpoint + '"'))
         $example = $example.Replace('ITG.key', ('i' * 101)).Replace('HUDU.key', ('h' * 24)).Replace('https://api.itglue.com', 'https://api.eu.itglue.com').Replace('https://changeme.huducloud.com', $fixture.HuduBaseDomain).Replace('https://changeme.itglue.com', $fixture.ITGURL).Replace('changeme inc.', $fixture.InternalCompany).Replace('c:\tmp\export', $fixture.ITGlueExportPath)
         if ($NamedDebugFolder) {
             $example = $example.Replace('$debugFolder = $null', '$debugFolder = Join-Path $PSScriptRoot "named-tenant-$([guid]::NewGuid())"')
@@ -246,6 +255,7 @@ foreach ($path in @($errors_folder,$settings_folder,$logs_folder)) { $null=New-I
         Assert-Initialization ($ITGAPIEndpoint -eq $expectedAPIEndpoint) 'Endpoint was not normalized, corrected, or came from an old configuration.'
         Assert-Initialization ($settings.ITGAPIEndpoint -eq $ITGAPIEndpoint -and $environmentSettings.ITGAPIEndpoint -eq $ITGAPIEndpoint) 'Settings consumers received inconsistent endpoints.'
         Assert-Initialization ($script:moduleSourceEndpoint -eq $expectedAPIEndpoint -and $script:regionVerificationCalls -gt 0) 'Module setup used the wrong region or ran before region verification.'
+        Assert-Initialization ($script:moduleSourceKey -ceq $expectedITGKey) 'Module setup did not receive the decoded IT Glue API key after region validation.'
         if ($IncorrectRegion -or $MissingRegion) {
             $savedSettings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
             Assert-Initialization ($savedSettings.ITGAPIEndpoint -eq $expectedAPIEndpoint) 'The detected region was not persisted.'
@@ -287,9 +297,10 @@ foreach ($path in @($errors_folder,$settings_folder,$logs_folder)) { $null=New-I
             Assert-Initialization ($savedSettings.ITGURL -eq $expectedITGUrl) 'The detected tenant URL was not persisted.'
         }
         Assert-Initialization ($script:manualITGlueUrlPrompts -eq $(if ($TenantUrlUnavailable) { 1 } else { 0 })) 'Missing URL discovery prompted unnecessarily or failed to fall back to manual entry.'
-        if (-not $TenantUrlUnavailable) {
-            Assert-Initialization ($script:tenantUrlSampleCalls -eq 0) 'Initialization did not reuse organization records from the region check.'
-        }
+        $expectedContactRequests = if ($MissingTenantUrl -or $Source -eq 'Interactive') { 1 } else { 0 }
+        Assert-Initialization ($script:tenantUrlSampleCalls -eq $expectedContactRequests) 'Contact discovery was skipped for a missing URL or ran unnecessarily for a supplied URL.'
+        $expectedLocationRequests = if ($expectedContactRequests -gt 0 -and ($TenantUrlUnavailable -or $UseLocationFallback)) { 1 } else { 0 }
+        Assert-Initialization ($script:locationUrlSampleCalls -eq $expectedLocationRequests) 'Locations were not used as a fallback or were queried unnecessarily.'
         if ($KeyPasteArtifacts) {
             $savedSettings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
             foreach ($encryptedKey in @($settings.ITGKey, $environmentSettings.ITGKey, $savedSettings.ITGKey)) {
@@ -596,13 +607,27 @@ function Invoke-WebRequest {
     [CmdletBinding()]
     param($Method, $Uri, $Headers, $ContentType)
     $requestUri = [uri]$Uri
-    if ($requestUri.AbsolutePath -ne '/organizations' -or $requestUri.Host -notin @('api.itglue.com','api.eu.itglue.com','api.au.itglue.com')) { throw 'Unexpected web request during offline initialization.' }
-    if ($Uri.EndsWith('=1')) { $script:regionVerificationCalls++ }
+    if ($requestUri.AbsolutePath -notin @('/organizations','/contacts','/locations') -or $requestUri.Host -notin @('api.itglue.com','api.eu.itglue.com','api.au.itglue.com')) { throw 'Unexpected web request during offline initialization.' }
+    if ($requestUri.AbsolutePath -eq '/organizations') { $script:regionVerificationCalls++ }
+    elseif ($requestUri.AbsolutePath -eq '/locations') { $script:locationUrlSampleCalls++ }
     else { $script:tenantUrlSampleCalls++ }
-    if ($requestUri.GetLeftPart([UriPartial]::Authority) -ne $script:workingITGlueRegion) { throw 'HTTP 401' }
-    $organization = @{id=1;attributes=@{'resource-url'="$($script:tenantUrlForDiscovery)/1"}}
-    if ($script:tenantUrlUnavailable) { $organization.attributes = @{name='No tenant URL'} }
-    return @{StatusCode=200;Content=(@{data=@($organization)} | ConvertTo-Json -Depth 10)}
+    if ($requestUri.GetLeftPart([UriPartial]::Authority) -ne $script:workingITGlueRegion) {
+        if ($script:unexpectedFirstRegionResponse -and $requestUri.Host -eq 'api.itglue.com') {
+            return @{StatusCode=200;Content=[Text.Encoding]::UTF8.GetBytes('{"message":"Unexpected region response"}')}
+        }
+        throw 'HTTP 401'
+    }
+    $record = @{id=1;attributes=@{name='Organization without a URL'}}
+    if ($requestUri.AbsolutePath -eq '/contacts') {
+        $record.attributes = @{'resource-url'="$($script:tenantUrlForDiscovery)/1/contacts/2"}
+        if ($script:tenantUrlUnavailable -or $script:useLocationFallback) { $record.attributes = @{name='Contact without a resource URL'} }
+    }
+    if ($requestUri.AbsolutePath -eq '/locations') {
+        $record.attributes = @{'resource-url'="$($script:tenantUrlForDiscovery)/1/locations/2"}
+        if ($script:tenantUrlUnavailable) { $record.attributes = @{name='Location without a resource URL'} }
+    }
+    $json = @{data=@($record)} | ConvertTo-Json -Depth 10
+    return @{StatusCode=200;Content=[Text.Encoding]::UTF8.GetBytes($json)}
 }
 function Invoke-RestMethod { throw 'Unexpected API request during offline initialization.' }
 function Set-ExternalModulesInitialized {
@@ -613,6 +638,7 @@ function Set-ExternalModulesInitialized {
     $script:connectedDomain = $HuduBaseURL
     $script:connectedKey = $HuduAPIKey
     $script:moduleSourceEndpoint = $ITGAPIEndpoint
+    $script:moduleSourceKey = $ITGKey
     return [version]'2.48.0'
 }
 function Get-ParalellismSettingsInfo { param($MigrationParallelismLimit) return 'Offline module stub' }
@@ -665,6 +691,10 @@ function Get-ParalellismSettingsInfo { param($MigrationParallelismLimit) return 
     Invoke-InitializationScenario -Source Saved -IncorrectRegion -MissingTenantUrl
     Invoke-InitializationScenario -Mode Lite -Source Saved -MissingRegion -MissingTenantUrl
     Invoke-InitializationScenario -Source Interactive -TenantUrlUnavailable
+    Invoke-InitializationScenario -Source Saved -MissingTenantUrl -UseLocationFallback
+    Invoke-InitializationScenario -Mode Lite -Source Saved -MissingRegion -MissingTenantUrl -UseLocationFallback
+    Invoke-InitializationScenario -Source Saved -MissingRegion -MissingTenantUrl -UseLocationFallback -UnexpectedFirstRegionResponse
+    Invoke-InitializationScenario -Mode Lite -Source Saved -MissingRegion -UnexpectedFirstRegionResponse
     Invoke-InitializationScenario -SwitchConfiguration
     Invoke-InitializationScenario -Mode Full -FailModuleLoad
     Invoke-InitializationScenario -Mode Lite -FailModuleLoad

@@ -156,7 +156,7 @@ function Test-ITGlueAPIKeyPasswordScope {
                 $listBody = if ([string]::IsNullOrWhiteSpace($listResponse.Content)) {
                     $null
                 } else {
-                    $listResponse.Content | ConvertFrom-Json -Depth 20 -ErrorAction Stop
+                    ConvertFrom-ITGlueWebResponseJson -Response $listResponse
                 }
             }
 
@@ -218,7 +218,7 @@ function Test-ITGlueAPIKeyPasswordScope {
             $showBody = if ([string]::IsNullOrWhiteSpace($showResponse.Content)) {
                 $null
             } else {
-                $showResponse.Content | ConvertFrom-Json -Depth 20 -ErrorAction Stop
+                ConvertFrom-ITGlueWebResponseJson -Response $showResponse
             }
         }
 
