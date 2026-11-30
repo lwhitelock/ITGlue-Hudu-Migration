@@ -27,6 +27,7 @@ function Invoke-InitializationScenario {
         [switch]$RelaunchMain,
         [switch]$NamedDebugFolder,
         [switch]$KeyPasteArtifacts,
+        [switch]$IncorrectRegion,
         [switch]$ReturnRunContext,
         [switch]$PassThru
     )
@@ -70,6 +71,10 @@ function Invoke-InitializationScenario {
         customBrandedDomain = 'y'
         ITGCustomDomains = 'https://retired.invalid'
     }
+    $expectedAPIEndpoint = $fixture.ITGAPIEndpoint.Trim().TrimEnd('/')
+    $script:workingITGlueRegion = $expectedAPIEndpoint
+    $script:regionVerificationCalls = 0
+    if ($IncorrectRegion) { $fixture.ITGAPIEndpoint = 'https://api.itglue.com' }
     if ($IncludeIDFalse) { $fixture.IncludeITGlueID = $false }
     $settings = $null; $environmentSettings = $null
     $settingsPath = $null
@@ -228,8 +233,13 @@ foreach ($path in @($errors_folder,$settings_folder,$logs_folder)) { $null=New-I
         Assert-Initialization ($environmentSettings.IncludeITGlueID -eq $settings.IncludeITGlueID) 'Settings consumers received inconsistent defaults.'
         Assert-Initialization (-not $settings.ContainsKey('ITGCustomDomains') -and -not $settings.ContainsKey('customBrandedDomain')) 'Retired domains survived settings normalization.'
         Assert-Initialization ($ResumePrevious -eq (-not $ResumeFalse)) 'Resume default or explicit false was lost.'
-        Assert-Initialization ($ITGAPIEndpoint -eq $fixture.ITGAPIEndpoint.Trim().TrimEnd('/')) 'Endpoint was not normalized or came from an old configuration.'
+        Assert-Initialization ($ITGAPIEndpoint -eq $expectedAPIEndpoint) 'Endpoint was not normalized, corrected, or came from an old configuration.'
         Assert-Initialization ($settings.ITGAPIEndpoint -eq $ITGAPIEndpoint -and $environmentSettings.ITGAPIEndpoint -eq $ITGAPIEndpoint) 'Settings consumers received inconsistent endpoints.'
+        Assert-Initialization ($script:moduleSourceEndpoint -eq $expectedAPIEndpoint -and $script:regionVerificationCalls -gt 0) 'Module setup used the wrong region or ran before region verification.'
+        if ($IncorrectRegion) {
+            $savedSettings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
+            Assert-Initialization ($savedSettings.ITGAPIEndpoint -eq $expectedAPIEndpoint) 'The detected region was not persisted.'
+        }
         Assert-Initialization ($settingsPath -eq (Join-Path $settings_folder 'settings.json') -or $isLite) 'Full init did not select the run-owned settings file.'
         Assert-Initialization ($settings.MigrationLogs -eq $logs_folder -and $environmentSettings.MigrationLogs -eq $logs_folder) 'The selected run and effective log paths disagree.'
         if ($priorFolder) {
@@ -276,6 +286,8 @@ foreach ($path in @($errors_folder,$settings_folder,$logs_folder)) { $null=New-I
             $fixture.HuduBaseDomain = 'https://other-target.huducloud.com'
             $fixture.ITGURL = 'https://other-source.itglue.com'
             $fixture.ITGAPIEndpoint = 'https://api.au.itglue.com'
+            $expectedAPIEndpoint = $fixture.ITGAPIEndpoint
+            $script:workingITGlueRegion = $expectedAPIEndpoint
             $expectedHuduKey = 'j' * 24; $expectedITGKey = 'k' * 101; $expectedCurrency = 'AUD'
             $fixture.HuduAPIKey = ConvertTo-SecureString $expectedHuduKey -AsPlainText -Force | ConvertFrom-SecureString
             $fixture.ITGKey = ConvertTo-SecureString $expectedITGKey -AsPlainText -Force | ConvertFrom-SecureString
@@ -558,7 +570,15 @@ function Select-ObjectFromList {
     foreach ($pattern in $script:testSelectAnswers.Keys) { if ($message -like $pattern) { return $script:testSelectAnswers[$pattern] } }
     throw "Unexpected selection prompt: $message"
 }
-function Invoke-WebRequest { throw 'Unexpected web request during offline initialization.' }
+function Invoke-WebRequest {
+    [CmdletBinding()]
+    param($Method, $Uri, $Headers, $ContentType)
+    $requestUri = [uri]$Uri
+    if ($requestUri.AbsolutePath -ne '/organizations' -or $requestUri.Host -notin @('api.itglue.com','api.eu.itglue.com','api.au.itglue.com')) { throw 'Unexpected web request during offline initialization.' }
+    $script:regionVerificationCalls++
+    if ($requestUri.GetLeftPart([UriPartial]::Authority) -ne $script:workingITGlueRegion) { throw 'HTTP 401' }
+    return @{StatusCode=200;Content='{"data":[]}'}
+}
 function Invoke-RestMethod { throw 'Unexpected API request during offline initialization.' }
 function Set-ExternalModulesInitialized {
     param($RequiredHuduVersion, $DisallowedVersions, $HuduBaseURL, $HuduAPIKey, [bool]$RefreshHuduApiForkEachRun)
@@ -567,6 +587,7 @@ function Set-ExternalModulesInitialized {
     if ($script:failModuleLoad) { throw 'Simulated module initialization failure.' }
     $script:connectedDomain = $HuduBaseURL
     $script:connectedKey = $HuduAPIKey
+    $script:moduleSourceEndpoint = $ITGAPIEndpoint
     return [version]'2.48.0'
 }
 function Get-ParalellismSettingsInfo { param($MigrationParallelismLimit) return 'Offline module stub' }
@@ -611,6 +632,8 @@ function Get-ParalellismSettingsInfo { param($MigrationParallelismLimit) return 
     Invoke-InitializationScenario -Source Saved -KeyPasteArtifacts
     Invoke-InitializationScenario -Source Interactive -KeyPasteArtifacts
     Invoke-InitializationScenario -Mode Lite -Source Saved -KeyPasteArtifacts
+    Invoke-InitializationScenario -Source Saved -IncorrectRegion
+    Invoke-InitializationScenario -Mode Lite -Source Saved -IncorrectRegion
     Invoke-InitializationScenario -SwitchConfiguration
     Invoke-InitializationScenario -Mode Full -FailModuleLoad
     Invoke-InitializationScenario -Mode Lite -FailModuleLoad

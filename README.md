@@ -78,6 +78,8 @@ for currency overrides, manual-review behavior, and HuduAPI module recommendatio
 
 Note- since CName-pointed itglue custom domains are now-discuraged, if you are using a custom domain for your ITglue instance, be sure to use that for your itglue url when asked or filling out environment variables in GUI or file.
 
+IT Glue initialization verifies `ITGAPIEndpoint` before starting exports. If the configured region returns **401**, the script checks the other official regions (North America, Europe, and Australia) and saves an endpoint that accepts your key. If every region rejects the key, verify that the key is correct and active. A **403** in the configured region stops with IP Access Control guidance. Authentication failures are reported separately from missing Password Access.
+
 # Prerequisites -  ***Hudu Instance***
 
 It's recommended to have a fresh Hudu install with no integrations setup. You'll want to sync things like companies and contacts from your PSA and configurations from your RMM **after** the migration is completed. Don’t setup any custom Asset Layouts and let the migration create the initial assets.

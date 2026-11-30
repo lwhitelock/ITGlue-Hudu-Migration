@@ -38,12 +38,17 @@ if ($DisallowedVersions -contains [version]($CurrentVersion)) {
 $backups=$(if ($true -eq $NonInteractive) {"Y"} else {Read-Host "Y/n"})
 
 write-host "Checking your API keys to make sure they are scoped for password access" -ForegroundColor DarkCyan
-$itglueScopeOk = Test-ITGlueAPIKeyPasswordScope
+$itglueScopeCheck = Test-ITGlueAPIKeyPasswordScope -Detailed
+$itglueScopeOk = $itglueScopeCheck.Success
 $huduScopeOk = Test-HuduAPIKeyScope
 write-host "Hudu API Key Scope for Password Access: $huduScopeOk"
 write-host "IT Glue API Key Scope for Password Access: $itglueScopeOk"
 if (-not $true -eq $itglueScopeOk -or -not $true -eq $huduScopeOk) {
-    Write-Host "One or both of your API keys do not have the required scope for password access. Please update the key scopes and try again." -ForegroundColor Red
+    if (-not $itglueScopeOk -and -not $itglueScopeCheck.Determined) {
+        Write-Host "IT Glue API access could not be verified. Resolve the region, credentials, or access restriction reported above, then run the migration again." -ForegroundColor Red
+    } else {
+        Write-Host "One or both of your API keys do not have the required scope for password access. Please update the key scopes and try again." -ForegroundColor Red
+    }
     Stop-ITGlueExportBootstrapJobIfRunning
     exit 1
 }

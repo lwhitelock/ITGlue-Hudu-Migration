@@ -41,6 +41,7 @@ if (-not ($IsWindows -and [Environment]::OSVersion.Version -ge [version]'10.0.10
 try {Set-StrictMode -Off} catch {}
 . $PSScriptRoot\Private\Initialize-MigrationSettings.ps1
 . $PSScriptRoot\Public\Normalize-ITGlueAPIKey.ps1
+. $PSScriptRoot\Public\Resolve-ITGlueApiRegion.ps1
 # Dot-sourcing keeps these variables in the caller's scope. Never search parent
 # scopes or use a process-wide registry to discover another invocation's run.
 $previousMigrationRun = Get-Variable -Name ITGlueHuduMigrationRun -Scope Local -ValueOnly -ErrorAction Ignore
@@ -305,6 +306,18 @@ if ($itgKeyNeedsSaving -or $normalizedITGKey -cne $ITGKey) {
     UpdateSavedSettings -newSettings $environmentSettings
 }
 $settings.ITGKey = $environmentSettings.ITGKey
+
+# Confirm the region before starting exports or initializing ITGlueAPI globals.
+$itgRegionCheck = Resolve-ITGlueApiRegion -ITGlueBaseUrl $ITGAPIEndpoint `
+    -ITGlueApiKey (ConvertTo-SecureString $ITGKey -AsPlainText -Force)
+if (-not $itgRegionCheck.Success) { throw $itgRegionCheck.Message }
+if ($itgRegionCheck.RegionChanged) {
+    $ITGAPIEndpoint = $itgRegionCheck.BaseUrl
+    $settings.ITGAPIEndpoint = $ITGAPIEndpoint
+    $environmentSettings | Add-Member -MemberType NoteProperty -Name ITGAPIEndpoint -Value $ITGAPIEndpoint -Force
+    UpdateSavedSettings -newSettings $environmentSettings
+    Write-Host "The supplied IT Glue API region was incorrect. Automatically updated ITGAPIEndpoint to $ITGAPIEndpoint and saved it for this migration." -ForegroundColor Yellow
+}
 
 #Enter your primary IT Glue internal URL
 $ITGURL = $environmentSettings.ITGURL
