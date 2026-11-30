@@ -153,6 +153,8 @@ Manual export still works as a legacy fallback. See [Addendum - Manual Export Le
 2. You want to create a new key (+) and be sure to check off "Password Access"
 3. Store the API key in a safe place as ITGlue will only show you the key once. 
 
+Initialization automatically removes copy/paste artifacts from ITGlue keys, including whitespace, line breaks, zero-width characters, and copied quotes. `Normalize-ITGlueAPIKey` preserves ASCII letters, digits, `.`, `_`, and `-`, and warns with only the number of characters removed. Keys loaded from saved settings are also cleaned and saved encrypted in the active run's settings. Cleanup cannot repair an incorrect or revoked key; verify the API endpoint matches your ITGlue region if authentication still fails.
+
 <img width="750" alt="IT_Glue_Migration_Guide" src="https://github.com/user-attachments/assets/f1f4868a-760f-46e2-ac94-cabf08146991" />
 
 ### Hudu API Key

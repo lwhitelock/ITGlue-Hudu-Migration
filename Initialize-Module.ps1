@@ -40,6 +40,7 @@ if (-not ($IsWindows -and [Environment]::OSVersion.Version -ge [version]'10.0.10
 }
 try {Set-StrictMode -Off} catch {}
 . $PSScriptRoot\Private\Initialize-MigrationSettings.ps1
+. $PSScriptRoot\Public\Normalize-ITGlueAPIKey.ps1
 # Dot-sourcing keeps these variables in the caller's scope. Never search parent
 # scopes or use a process-wide registry to discover another invocation's run.
 $previousMigrationRun = Get-Variable -Name ITGlueHuduMigrationRun -Scope Local -ValueOnly -ErrorAction Ignore
@@ -95,6 +96,7 @@ function CollectAndSaveSettings {
     $ITGKey = if ($settings.ITGKey) {
         try { ConvertSecureStringToPlainText ($settings.ITGKey | ConvertTo-SecureString) } catch { '' }
     } else { $ITGKey ?? '' }
+    $ITGKey = Normalize-ITGlueAPIKey -ApiKey $ITGKey
     while ($HuduAPIKey.Length -ne 24) {
         $HuduAPIKey = (Read-Host -Prompt "Get a Hudu API Key from $($settings.HuduBaseDomain)/admin/api_keys").Trim()
         if ($HuduAPIKey.Length -ne 24) {
@@ -102,9 +104,9 @@ function CollectAndSaveSettings {
         }
     }
     while ($ITGKey.Length -notin 100..105) {
-        $ITGKey = (Read-Host -Prompt 'Enter your ITGlue API Key (must have password access). Should be 101-104 characters.').Trim()
-        if ($ITGKey.Length -notin 101..105) {
-            Write-Host "This doesn't seem to be a valid ITGlue API key. It is $($ITGKey.Length) characters long, but should be 101-104." -ForegroundColor Red
+        $ITGKey = Normalize-ITGlueAPIKey -ApiKey (Read-Host -Prompt 'Enter your ITGlue API Key (must have password access). Should be 100-105 characters.')
+        if ($ITGKey.Length -notin 100..105) {
+            Write-Host "This doesn't seem to be a valid ITGlue API key. It is $($ITGKey.Length) characters long, but should be 100-105." -ForegroundColor Red
         }
     }
     $settings.ITGKey = ConvertTo-SecureString -String $ITGKey -AsPlainText -Force | ConvertFrom-SecureString
@@ -236,6 +238,7 @@ if ($InitType -eq 'Full') {
         $settings.HuduAPIKey = ConvertTo-SecureString $HuduAPIKey -AsPlainText -Force | ConvertFrom-SecureString
     }
     if (-not $settings.ITGKey -and $ITGKey) {
+        $ITGKey = Normalize-ITGlueAPIKey -ApiKey $ITGKey
         $settings.ITGKey = ConvertTo-SecureString $ITGKey -AsPlainText -Force | ConvertFrom-SecureString
     }
     UpdateSavedSettings $settings
@@ -286,15 +289,22 @@ if ($environmentSettings) {
     }
 }
 
+$itgKeyNeedsSaving = $false
 try {
     $ITGKey = ConvertSecureStringToPlainText -SecureString ($environmentSettings.ITGKey|ConvertTo-SecureString)
 }
 catch {
     Write-Host "Your ITG API Key is not readable!!!" -ForegroundColor Yellow
     $ITGKey = Read-Host 'Enter your ITGlue API Key. MAKE SURE TO USE AN API KEY WITH PASSWORD ACCESS'
+    $itgKeyNeedsSaving = $true
+}
+$normalizedITGKey = Normalize-ITGlueAPIKey -ApiKey $ITGKey
+if ($itgKeyNeedsSaving -or $normalizedITGKey -cne $ITGKey) {
+    $ITGKey = $normalizedITGKey
     $environmentSettings.ITGKey = ConvertTo-SecureString -String $ITGKey -AsPlainText -Force | ConvertFrom-SecureString
     UpdateSavedSettings -newSettings $environmentSettings
 }
+$settings.ITGKey = $environmentSettings.ITGKey
 
 #Enter your primary IT Glue internal URL
 $ITGURL = $environmentSettings.ITGURL
@@ -578,6 +588,7 @@ $CurrentVersion = Set-ExternalModulesInitialized -RequiredHuduVersion $requiredH
 if (get-command -name Set-HapiErrorsDirectory -ErrorAction SilentlyContinue){try {Set-HapiErrorsDirectory -Path "$errorsfolder" -skipRetry $false} catch {}}
 
 if ($null -eq $MigrationParallelismLimit -or $MigrationParallelismLimit -lt 2 -or $MigrationParallelismLimit -gt 16){$defaultMigrationParallelismLimit = [math]::Min(24, [math]::Max(2, ([Environment]::ProcessorCount - 1) * 2)); $MigrationParallelismLimit = [int]($MigrationParallelismLimit ?? $defaultMigrationParallelismLimit); $MigrationParallelismLimit = [math]::Min(24, [math]::Max(2, $MigrationParallelismLimit));}
+$MigrationParallelismLimit = 28
 $UseFastArticleContentCommit = $UseFastArticleContentCommit ?? $true; $UseFastLabelCommit = $UseFastLabelCommit ?? $true; $UseFastAssetCommit = $UseFastAssetCommit ?? $true; $UseFastRelationCommit = $UseFastRelationCommit ?? $true; $UseFastArchiveCommit = $UseFastArchiveCommit ?? $true; $HuduFastCommitHeaders = $HuduFastCommitHeaders ?? @{}; $ParalellismSettingsInfo = Get-ParalellismSettingsInfo -MigrationParallelismLimit $MigrationParallelismLimit;
 write-host $ParalellismSettingsInfo
 $activeMigrationRun.Settings = $environmentSettings

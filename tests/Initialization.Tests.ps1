@@ -26,6 +26,7 @@ function Invoke-InitializationScenario {
         [switch]$StandaloneLite,
         [switch]$RelaunchMain,
         [switch]$NamedDebugFolder,
+        [switch]$KeyPasteArtifacts,
         [switch]$ReturnRunContext,
         [switch]$PassThru
     )
@@ -44,7 +45,14 @@ function Invoke-InitializationScenario {
     $defaultSettingsPath = Join-Path $settings_folder 'settings.json'
     $HuduAPIKey = 'h' * 24
     $ITGKey = 'i' * 101
+    if ($KeyPasteArtifacts) {
+        $ITGKey = 'ITG.' + ('0123456789abcdef' * 2) + '.' + ('Az0_-' * 12) + 'Wxyz'
+    }
     $expectedHuduKey = $HuduAPIKey; $expectedITGKey = $ITGKey
+    if ($KeyPasteArtifacts) {
+        $ITGKey = '"' + [char]0xFEFF + $ITGKey.Substring(0, 45) + [char]0x200B + "`r`n" + $ITGKey.Substring(45) + [char]0x00A0 + '"'
+    }
+    $testInputITGKey = $ITGKey
     $expectedCurrency = 'EUR'
     $fixture = @{
         HuduBaseDomain = 'https://offline.huducloud.com'
@@ -133,7 +141,7 @@ function Invoke-InitializationScenario {
                 '*Set the base domain*' = $fixture.HuduBaseDomain
                 '*Set the domain of your ITGlue*' = $fixture.ITGURL
                 '*Get a Hudu API Key*' = ('h' * 24)
-                '*Enter your ITGlue API Key*' = ('i' * 101)
+                '*Enter your ITGlue API Key*' = $testInputITGKey
                 '*exact name of the ITGlue Organization*' = $fixture.InternalCompany
                 '*Prefix*Configuration*' = ''
                 '*Prefix*Asset Layout*' = ''
@@ -253,6 +261,13 @@ foreach ($path in @($errors_folder,$settings_folder,$logs_folder)) { $null=New-I
         }
         Assert-Initialization ($script:connectedDomain -eq $fixture.HuduBaseDomain -and $script:connectedKey -ceq $expectedHuduKey) 'Module setup did not receive the selected Hudu connection.'
         Assert-Initialization ($ITGKey -ceq $expectedITGKey -and $ITGURL -eq $fixture.ITGURL) 'Saved ITGlue credentials or URL came from an old configuration.'
+        if ($KeyPasteArtifacts) {
+            $savedSettings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
+            foreach ($encryptedKey in @($settings.ITGKey, $environmentSettings.ITGKey, $savedSettings.ITGKey)) {
+                $decryptedKey = ConvertSecureStringToPlainText ($encryptedKey | ConvertTo-SecureString)
+                Assert-Initialization ($decryptedKey -ceq $expectedITGKey) 'A settings consumer retained copy/paste artifacts in the encrypted key.'
+            }
+        }
         Assert-Initialization ($CurrentVersion -eq [version]'2.48.0') 'Module initialization result was lost.'
         Assert-Initialization ($script:lastModuleRefresh -eq (-not $isLite)) 'Lite initialization requested a module-fork refresh.'
         $mapping = Get-HuduNumberFieldMapping @{id='1';attributes=@{kind='Number';name='Monthly cost'}} -ITGAPIEndpoint $ITGAPIEndpoint
@@ -592,6 +607,10 @@ function Get-ParalellismSettingsInfo { param($MigrationParallelismLimit) return 
     Invoke-InitializationScenario -Source Environment -IncludeIDFalse -ResumeFalse
     Invoke-InitializationScenario -Source Environment -StaleSession
     Invoke-InitializationScenario -Source CustomSaved
+    Invoke-InitializationScenario -Source Environment -KeyPasteArtifacts
+    Invoke-InitializationScenario -Source Saved -KeyPasteArtifacts
+    Invoke-InitializationScenario -Source Interactive -KeyPasteArtifacts
+    Invoke-InitializationScenario -Mode Lite -Source Saved -KeyPasteArtifacts
     Invoke-InitializationScenario -SwitchConfiguration
     Invoke-InitializationScenario -Mode Full -FailModuleLoad
     Invoke-InitializationScenario -Mode Lite -FailModuleLoad
