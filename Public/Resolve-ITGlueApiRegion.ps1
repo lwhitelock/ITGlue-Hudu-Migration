@@ -3,15 +3,21 @@
 function Resolve-ITGlueApiRegion {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][string]$ITGlueBaseUrl,
+        [AllowNull()][AllowEmptyString()][string]$ITGlueBaseUrl,
         [Parameter(Mandatory)][securestring]$ITGlueApiKey
     )
 
-    $originalBaseUrl = $ITGlueBaseUrl.Trim().TrimEnd('/')
+    $originalBaseUrl = ([string]$ITGlueBaseUrl).Trim().TrimEnd('/')
+    $hasConfiguredRegion = -not [string]::IsNullOrWhiteSpace($originalBaseUrl)
     $regions = @('https://api.itglue.com', 'https://api.eu.itglue.com', 'https://api.au.itglue.com')
-    $candidates = @($originalBaseUrl) + @($regions | Where-Object { $_ -ne $originalBaseUrl })
+    $candidates = if ($hasConfiguredRegion) {
+        @($originalBaseUrl) + @($regions | Where-Object { $_ -ne $originalBaseUrl })
+    } else { $regions }
     $attempts = [System.Collections.Generic.List[object]]::new()
     $apiKey = [pscredential]::new('user', $ITGlueApiKey).GetNetworkCredential().Password
+    if (-not $hasConfiguredRegion) {
+        Write-Host 'No IT Glue API region was provided. Detecting the region from your API key...' -ForegroundColor Cyan
+    }
 
     foreach ($candidate in $candidates) {
         try {
@@ -35,16 +41,17 @@ function Resolve-ITGlueApiRegion {
                 RegionChanged = $candidate -ne $originalBaseUrl
                 StatusCode = $statusCode
                 Attempts = @($attempts.ToArray())
+                Organizations = @($body['data'])
                 Message = "IT Glue accepted the API key at $candidate."
             }
         } catch {
             $statusCode = Get-ITGlueApiExceptionStatusCode -ErrorRecord $_
             $attempts.Add([pscustomobject]@{BaseUrl=$candidate;StatusCode=$statusCode})
             $message = Get-ITGlueApiAccessFailureMessage -StatusCode $statusCode -BaseUrl $candidate -ErrorMessage $_.Exception.Message
-            # Only authentication failure in the configured region starts discovery.
-            # A 403 there needs IP/permission guidance, not attempts in other regions.
-            if ($candidate -eq $originalBaseUrl -and $statusCode -ne 401) { break }
-            if ($candidate -eq $originalBaseUrl) {
+            # Only a 401 from the first endpoint triggers attempts elsewhere.
+            # A 403 there needs IP/permission guidance.
+            if ($attempts.Count -eq 1 -and $statusCode -ne 401) { break }
+            if ($hasConfiguredRegion -and $candidate -eq $originalBaseUrl) {
                 Write-Host 'IT Glue returned 401 in the configured region. You may have supplied an incorrect region. Checking the other IT Glue regions automatically...' -ForegroundColor Yellow
             }
         }

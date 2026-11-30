@@ -28,6 +28,9 @@ function Invoke-InitializationScenario {
         [switch]$NamedDebugFolder,
         [switch]$KeyPasteArtifacts,
         [switch]$IncorrectRegion,
+        [switch]$MissingRegion,
+        [switch]$MissingTenantUrl,
+        [switch]$TenantUrlUnavailable,
         [switch]$ReturnRunContext,
         [switch]$PassThru
     )
@@ -72,9 +75,16 @@ function Invoke-InitializationScenario {
         ITGCustomDomains = 'https://retired.invalid'
     }
     $expectedAPIEndpoint = $fixture.ITGAPIEndpoint.Trim().TrimEnd('/')
+    $expectedITGUrl = $fixture.ITGURL
+    $script:tenantUrlForDiscovery = $expectedITGUrl
+    $script:tenantUrlUnavailable = [bool]$TenantUrlUnavailable
+    $script:manualITGlueUrlPrompts = 0
+    $script:tenantUrlSampleCalls = 0
     $script:workingITGlueRegion = $expectedAPIEndpoint
     $script:regionVerificationCalls = 0
     if ($IncorrectRegion) { $fixture.ITGAPIEndpoint = 'https://api.itglue.com' }
+    if ($MissingRegion) { $fixture.Remove('ITGAPIEndpoint') }
+    if ($MissingTenantUrl) { $fixture.Remove('ITGURL') }
     if ($IncludeIDFalse) { $fixture.IncludeITGlueID = $false }
     $settings = $null; $environmentSettings = $null
     $settingsPath = $null
@@ -95,7 +105,7 @@ function Invoke-InitializationScenario {
     $ImportArticles = $false; $ImportPasswords = $false
     $convertStandalonePhotoArticles = $false; $MergedOrganizationTypes = $false
     $DisableWebsiteMonitoring = $false; $IncludeIgnoredFirstArticleDirectory = $false
-    $NonInteractive = $true; $ScopedMigration = $false; $importChecklists = $false
+    $NonInteractive = -not $TenantUrlUnavailable; $ScopedMigration = $false; $importChecklists = $false
     $importPasswordFolders = $false; $ImportConfigInterfaces = $false; $skipIntegratorLayouts = $false
     if ($Mode -eq 'Lite' -or $EntryPoint -in @('Get-MissingRelations.ps1', 'Add-HuduAttachmentsViaAPI.ps1')) {
         $AutoDownloadITGlueExport = $true # Lite must not start an export, even with the default enabled.
@@ -144,7 +154,7 @@ function Invoke-InitializationScenario {
             $sourceFiles += @{Path=$defaultSettingsPath;Text=(Get-Content -LiteralPath $defaultSettingsPath -Raw)}
             $script:testReadAnswers = @{
                 '*Set the base domain*' = $fixture.HuduBaseDomain
-                '*Set the domain of your ITGlue*' = $fixture.ITGURL
+                '*Set the domain of your ITGlue*' = $expectedITGUrl
                 '*Get a Hudu API Key*' = ('h' * 24)
                 '*Enter your ITGlue API Key*' = $testInputITGKey
                 '*exact name of the ITGlue Organization*' = $fixture.InternalCompany
@@ -236,7 +246,7 @@ foreach ($path in @($errors_folder,$settings_folder,$logs_folder)) { $null=New-I
         Assert-Initialization ($ITGAPIEndpoint -eq $expectedAPIEndpoint) 'Endpoint was not normalized, corrected, or came from an old configuration.'
         Assert-Initialization ($settings.ITGAPIEndpoint -eq $ITGAPIEndpoint -and $environmentSettings.ITGAPIEndpoint -eq $ITGAPIEndpoint) 'Settings consumers received inconsistent endpoints.'
         Assert-Initialization ($script:moduleSourceEndpoint -eq $expectedAPIEndpoint -and $script:regionVerificationCalls -gt 0) 'Module setup used the wrong region or ran before region verification.'
-        if ($IncorrectRegion) {
+        if ($IncorrectRegion -or $MissingRegion) {
             $savedSettings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
             Assert-Initialization ($savedSettings.ITGAPIEndpoint -eq $expectedAPIEndpoint) 'The detected region was not persisted.'
         }
@@ -270,7 +280,16 @@ foreach ($path in @($errors_folder,$settings_folder,$logs_folder)) { $null=New-I
             Assert-Initialization ($settingsPath -eq $defaultSettingsPath) 'An earlier session redirected settings to the wrong file.'
         }
         Assert-Initialization ($script:connectedDomain -eq $fixture.HuduBaseDomain -and $script:connectedKey -ceq $expectedHuduKey) 'Module setup did not receive the selected Hudu connection.'
-        Assert-Initialization ($ITGKey -ceq $expectedITGKey -and $ITGURL -eq $fixture.ITGURL) 'Saved ITGlue credentials or URL came from an old configuration.'
+        Assert-Initialization ($ITGKey -ceq $expectedITGKey -and $ITGURL -eq $expectedITGUrl) 'Saved ITGlue credentials or URL came from an old configuration.'
+        Assert-Initialization ($settings.ITGURL -eq $expectedITGUrl -and $environmentSettings.ITGURL -eq $expectedITGUrl) 'Settings consumers received inconsistent tenant URLs.'
+        if ($MissingTenantUrl) {
+            $savedSettings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
+            Assert-Initialization ($savedSettings.ITGURL -eq $expectedITGUrl) 'The detected tenant URL was not persisted.'
+        }
+        Assert-Initialization ($script:manualITGlueUrlPrompts -eq $(if ($TenantUrlUnavailable) { 1 } else { 0 })) 'Missing URL discovery prompted unnecessarily or failed to fall back to manual entry.'
+        if (-not $TenantUrlUnavailable) {
+            Assert-Initialization ($script:tenantUrlSampleCalls -eq 0) 'Initialization did not reuse organization records from the region check.'
+        }
         if ($KeyPasteArtifacts) {
             $savedSettings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
             foreach ($encryptedKey in @($settings.ITGKey, $environmentSettings.ITGKey, $savedSettings.ITGKey)) {
@@ -285,6 +304,8 @@ foreach ($path in @($errors_folder,$settings_folder,$logs_folder)) { $null=New-I
         if ($SwitchConfiguration -and $pass -eq 1) {
             $fixture.HuduBaseDomain = 'https://other-target.huducloud.com'
             $fixture.ITGURL = 'https://other-source.itglue.com'
+            $expectedITGUrl = $fixture.ITGURL
+            $script:tenantUrlForDiscovery = $expectedITGUrl
             $fixture.ITGAPIEndpoint = 'https://api.au.itglue.com'
             $expectedAPIEndpoint = $fixture.ITGAPIEndpoint
             $script:workingITGlueRegion = $expectedAPIEndpoint
@@ -561,6 +582,7 @@ function Get-EnsuredPath {
 }
 function Read-Host {
     param($Prompt)
+    if ($Prompt -like '*Set the domain of your ITGlue*') { $script:manualITGlueUrlPrompts++ }
     if ($script:testSettingsImportPath -and $Prompt -like '*settings.json*') { return $script:testSettingsImportPath }
     foreach ($pattern in $script:testReadAnswers.Keys) { if ($Prompt -like $pattern) { return $script:testReadAnswers[$pattern] } }
     throw "Unexpected input prompt: $Prompt"
@@ -575,9 +597,12 @@ function Invoke-WebRequest {
     param($Method, $Uri, $Headers, $ContentType)
     $requestUri = [uri]$Uri
     if ($requestUri.AbsolutePath -ne '/organizations' -or $requestUri.Host -notin @('api.itglue.com','api.eu.itglue.com','api.au.itglue.com')) { throw 'Unexpected web request during offline initialization.' }
-    $script:regionVerificationCalls++
+    if ($Uri.EndsWith('=1')) { $script:regionVerificationCalls++ }
+    else { $script:tenantUrlSampleCalls++ }
     if ($requestUri.GetLeftPart([UriPartial]::Authority) -ne $script:workingITGlueRegion) { throw 'HTTP 401' }
-    return @{StatusCode=200;Content='{"data":[]}'}
+    $organization = @{id=1;attributes=@{'resource-url'="$($script:tenantUrlForDiscovery)/1"}}
+    if ($script:tenantUrlUnavailable) { $organization.attributes = @{name='No tenant URL'} }
+    return @{StatusCode=200;Content=(@{data=@($organization)} | ConvertTo-Json -Depth 10)}
 }
 function Invoke-RestMethod { throw 'Unexpected API request during offline initialization.' }
 function Set-ExternalModulesInitialized {
@@ -634,6 +659,12 @@ function Get-ParalellismSettingsInfo { param($MigrationParallelismLimit) return 
     Invoke-InitializationScenario -Mode Lite -Source Saved -KeyPasteArtifacts
     Invoke-InitializationScenario -Source Saved -IncorrectRegion
     Invoke-InitializationScenario -Mode Lite -Source Saved -IncorrectRegion
+    Invoke-InitializationScenario -Source Saved -MissingRegion
+    Invoke-InitializationScenario -Source Saved -MissingTenantUrl
+    Invoke-InitializationScenario -Source Saved -MissingRegion -MissingTenantUrl -StaleSession
+    Invoke-InitializationScenario -Source Saved -IncorrectRegion -MissingTenantUrl
+    Invoke-InitializationScenario -Mode Lite -Source Saved -MissingRegion -MissingTenantUrl
+    Invoke-InitializationScenario -Source Interactive -TenantUrlUnavailable
     Invoke-InitializationScenario -SwitchConfiguration
     Invoke-InitializationScenario -Mode Full -FailModuleLoad
     Invoke-InitializationScenario -Mode Lite -FailModuleLoad

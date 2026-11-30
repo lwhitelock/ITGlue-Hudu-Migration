@@ -42,6 +42,7 @@ try {Set-StrictMode -Off} catch {}
 . $PSScriptRoot\Private\Initialize-MigrationSettings.ps1
 . $PSScriptRoot\Public\Normalize-ITGlueAPIKey.ps1
 . $PSScriptRoot\Public\Resolve-ITGlueApiRegion.ps1
+. $PSScriptRoot\Public\Resolve-ITGlueTenantUrl.ps1
 # Dot-sourcing keeps these variables in the caller's scope. Never search parent
 # scopes or use a process-wide registry to discover another invocation's run.
 $previousMigrationRun = Get-Variable -Name ITGlueHuduMigrationRun -Scope Local -ValueOnly -ErrorAction Ignore
@@ -83,11 +84,7 @@ function CollectAndSaveSettings {
     Write-Host "Settings- URLs:" -ForegroundColor Yellow
     $settings.HuduBaseDomain = $settings.HuduBaseDomain ?? 
         $((Read-Host -Prompt 'Set the base domain of your Hudu instance (e.g https://myinstance.huducloud.com)') -replace '[\\/]+$', '') -replace '^(?!https://)', 'https://'
-    $settings.ITGURL = $settings.ITGURL ?? 
-        $((Read-Host -Prompt 'Set the domain of your ITGlue instance (e.g https://your-company.itglue.com)') -replace '[\\/]+$', '') -replace '^(?!https://)', 'https://'
-    $settings.ITGAPIEndpoint = $settings.ITGAPIEndpoint ?? 
-        $(Select-ObjectFromList -objects @("https://api.itglue.com", "https://api.eu.itglue.com", "https://api.au.itglue.com") -message "Select ITGlue API Endpoint for your instance/region")
-    $instance = $settings.ITGURL.replace('https://','')
+    # Missing IT Glue URLs are resolved after the API key is available.
 
     # 2. User-Entry- Secrets
     Write-Host "Settings- Secrets:" -ForegroundColor Yellow
@@ -266,29 +263,9 @@ $HuduBaseDomain = $environmentSettings.HuduBaseDomain
 $ITGAPIEndpoint = @(
     $environmentSettings.ITGAPIEndpoint
     $settings.ITGAPIEndpoint
-    $ITGAPIEndpoint
 ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
-if ([string]::isNullOrWhiteSpace($ITGAPIEndpoint)){
-    $ITGAPIEndpoint = $(Select-ObjectFromList -objects @("https://api.itglue.com", "https://api.eu.itglue.com", "https://api.au.itglue.com") -message "Select ITGlue API Endpoint for your instance/region")
-}
-$ITGAPIEndpoint = $ITGAPIEndpoint.Trim() -replace '[\\/]+$', ''
-$settings.ITGAPIEndpoint = $ITGAPIEndpoint
-if ($environmentSettings) {
-    $savedITGAPIEndpoint = if ($environmentSettings -is [hashtable]) {
-        $environmentSettings['ITGAPIEndpoint']
-    } else {
-        $environmentSettings.ITGAPIEndpoint
-    }
-
-    if ($savedITGAPIEndpoint -ne $ITGAPIEndpoint) {
-        if ($environmentSettings -is [hashtable]) {
-            $environmentSettings['ITGAPIEndpoint'] = $ITGAPIEndpoint
-        } else {
-            $environmentSettings | Add-Member -MemberType NoteProperty -Name ITGAPIEndpoint -Value $ITGAPIEndpoint -Force
-        }
-        UpdateSavedSettings -newSettings $environmentSettings
-    }
-}
+if ([string]::IsNullOrWhiteSpace($ITGAPIEndpoint)) { $ITGAPIEndpoint = '' }
+else { $ITGAPIEndpoint = $ITGAPIEndpoint.Trim() -replace '[\\/]+$', '' }
 
 $itgKeyNeedsSaving = $false
 try {
@@ -311,16 +288,40 @@ $settings.ITGKey = $environmentSettings.ITGKey
 $itgRegionCheck = Resolve-ITGlueApiRegion -ITGlueBaseUrl $ITGAPIEndpoint `
     -ITGlueApiKey (ConvertTo-SecureString $ITGKey -AsPlainText -Force)
 if (-not $itgRegionCheck.Success) { throw $itgRegionCheck.Message }
-if ($itgRegionCheck.RegionChanged) {
-    $ITGAPIEndpoint = $itgRegionCheck.BaseUrl
-    $settings.ITGAPIEndpoint = $ITGAPIEndpoint
+$suppliedITGAPIEndpoint = $ITGAPIEndpoint
+$ITGAPIEndpoint = $itgRegionCheck.BaseUrl
+$settings.ITGAPIEndpoint = $ITGAPIEndpoint
+if ($environmentSettings.ITGAPIEndpoint -ne $ITGAPIEndpoint) {
     $environmentSettings | Add-Member -MemberType NoteProperty -Name ITGAPIEndpoint -Value $ITGAPIEndpoint -Force
     UpdateSavedSettings -newSettings $environmentSettings
+}
+if ([string]::IsNullOrWhiteSpace($suppliedITGAPIEndpoint)) {
+    Write-Host "Detected IT Glue API endpoint: $ITGAPIEndpoint. Saved it for this migration." -ForegroundColor Cyan
+} elseif ($itgRegionCheck.RegionChanged) {
     Write-Host "The supplied IT Glue API region was incorrect. Automatically updated ITGAPIEndpoint to $ITGAPIEndpoint and saved it for this migration." -ForegroundColor Yellow
 }
 
 #Enter your primary IT Glue internal URL
 $ITGURL = $environmentSettings.ITGURL
+if ([string]::IsNullOrWhiteSpace($ITGURL)) {
+    $tenantUrlCheck = Resolve-ITGlueTenantUrl -ITGlueBaseUrl $ITGAPIEndpoint `
+        -ITGlueApiKey (ConvertTo-SecureString $ITGKey -AsPlainText -Force) -Organizations $itgRegionCheck.Organizations
+    if ($tenantUrlCheck.Success) {
+        $ITGURL = $tenantUrlCheck.Url
+        Write-Host "Detected IT Glue tenant URL: $ITGURL" -ForegroundColor Cyan
+    } else {
+        Write-Warning $tenantUrlCheck.Message
+        if ($true -eq $NonInteractive -or $true -eq $environmentSettings.NonInteractive) {
+            throw 'IT Glue tenant URL discovery was unavailable. Set settings.ITGURL before running noninteractively.'
+        }
+        $ITGURL = Read-Host -Prompt 'Set the domain of your ITGlue instance (e.g https://your-company.itglue.com)'
+        if ([string]::IsNullOrWhiteSpace($ITGURL)) { throw 'IT Glue tenant URL is required when automatic discovery is unavailable.' }
+        $ITGURL = ($ITGURL.Trim() -replace '[\\/]+$', '') -replace '^(?!https://)', 'https://'
+    }
+    $settings.ITGURL = $ITGURL
+    $environmentSettings | Add-Member -MemberType NoteProperty -Name ITGURL -Value $ITGURL -Force
+    UpdateSavedSettings -newSettings $environmentSettings
+}
 
 # IT Glue Internal Company Name
 $InternalCompany = $environmentSettings.InternalCompany
