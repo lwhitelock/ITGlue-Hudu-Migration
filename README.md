@@ -14,8 +14,12 @@
 # Getting Started
 You'll want to make sure your Hudu instance is prepared for migration and that the machine you use to run this migration (executable or PowerShell) is also properly prepared.
 
+> [!IMPORTANT]
+> **Increase your Hudu API rate limit before starting the migration** [use these instructions](#increase-hudu-rate-limit) to avoid significantly longer migration times. Self-hosted users should increase their rate limit using the instructions in the Prerequisites section below, while Hudu-hosted users should [contact Hudu Support Via Web](https://support.hudu.com/hc/en-us/requests/new) or [Email support@hudu.com](mailto:support@hudu.com) to request a temporary rate limit increase.
+
 > [!CAUTION]
-> Depending on the size of your ITGlue instance, the migration script can take several hours to run (we've seen it take as long as 24 hours). As such, it's highly recommended to run the migration script on a Windows Server or a machine that has ***Windows Update and Sleep [temporarily] disabled***
+> Depending on the size of your ITGlue instance, the migration script can take thirty minutes or several hours to run (we've seen it take as long as 24 hours). As such, it's highly recommended to run the migration script on a Windows Server or a machine that has ***Windows Update and Sleep [temporarily] disabled***
+
 
 > [!IMPORTANT]
 > You must be on the ITGlue **Enterprise Plan** (or a legacy plan with API Access) to be able to run the migration.
@@ -107,9 +111,14 @@ If a core feature is configured for migration but not turned on / enabled in Hud
 
 This fork requires **Hudu `2.48.0` or newer**. Versions **`2.37.0`** and **`2.44.1`-`2.44.3`** are blocked. Upgrade self-hosted instances before running the migration.
 
-**2 (optional).** If you're self hosted, It's best to set ratelimit to be high. To do so, you can add this to your .env file and perform a docker compose down/up. If you're Cloud/Hudu hosted, the script will automatically wait if it hits the rate limit and will continue automatically.
+<a name="increase-hudu-rate-limit"></a>
+
+**2. Make sure Hudu's ratelimit has been increased**
+
+If you're self hosted, It's best to set ratelimit to be high. To do so, you can add this to your .env file and perform a docker compose down/up. If you're Cloud/Hudu hosted, the script will automatically wait if it hits the rate limit and will continue automatically, although this can add quite a bit of time!
 
 ***~$*** ```echo "RATE_LIMIT_REQUESTS=9999999" >> ~/hudu2/.env```
+Contact Hudu support [support@hudu.com](support@hudu.com) and we can increase your ratelimit for you.
 
 **3 (optional).** If you're just starting out of Hudu and don't have any important data in Hudu, it's best to start with a fresh instance.
 
