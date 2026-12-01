@@ -15,7 +15,7 @@
 You'll want to make sure your Hudu instance is prepared for migration and that the machine you use to run this migration (executable or PowerShell) is also properly prepared.
 
 > [!IMPORTANT]
-> **Increase your Hudu API rate limit before starting the migration** to avoid significantly longer migration times. Self-hosted users should increase their rate limit using the instructions in the Prerequisites section below, while Hudu-hosted users should [contact Hudu Support Via Web](https://support.hudu.com/hc/en-us/requests/new) or [Email support@hudu.com](support@hudu.com) to request a temporary rate limit increase.
+> **Increase your Hudu API rate limit before starting the migration** [use these instructions](#increase-hudu-rate-limit) to avoid significantly longer migration times. Self-hosted users should increase their rate limit using the instructions in the Prerequisites section below, while Hudu-hosted users should [contact Hudu Support Via Web](https://support.hudu.com/hc/en-us/requests/new) or [Email support@hudu.com](support@hudu.com) to request a temporary rate limit increase.
 
 > [!CAUTION]
 > Depending on the size of your ITGlue instance, the migration script can take thirty minutes or several hours to run (we've seen it take as long as 24 hours). As such, it's highly recommended to run the migration script on a Windows Server or a machine that has ***Windows Update and Sleep [temporarily] disabled***
@@ -110,6 +110,8 @@ If a core feature is configured for migration but not turned on / enabled in Hud
 **1. Make sure you are on a known-compatible Hudu version**
 
 This fork requires **Hudu `2.48.0` or newer**. Versions **`2.37.0`** and **`2.44.1`-`2.44.3`** are blocked. Upgrade self-hosted instances before running the migration.
+
+<a name="increase-hudu-rate-limit"></a>
 
 **2. Make sure Hudu's ratelimit has been increased**
 
