@@ -1,3 +1,5 @@
+param([string]$SettingsFile)
+
 if ($MyInvocation.InvocationName -eq '.') {
     Write-Host "Script was dot-sourced" -ForegroundColor Green
 } else {
@@ -5,117 +7,95 @@ if ($MyInvocation.InvocationName -eq '.') {
     exit 1
 }
 
-if (-not (Get-Command -Name Get-EnsuredPath -ErrorAction SilentlyContinue)) { . $PSScriptRoot\Public\Init-OptionsAndLogs.ps1 }
-$ErroredItemsFolder = $(Get-EnsuredPath -path $(join-path $(Resolve-Path .).path "debug"))
-
 # Main settings load
-. $PSScriptRoot\Initialize-Module.ps1 -InitType 'Full'
+. $PSScriptRoot\Initialize-Module.ps1 -InitType 'Full' -SettingsFile $SettingsFile
 
 # Use this to set the context of the script runs
-$FirstTimeLoad = 1
 
-if ((get-host).version.major -ne 7) {
-    Write-Host "Powershell 7 Required" -foregroundcolor Red
-    exit 1
-}
-
-try {Set-StrictMode -Off} catch {}
-
-############################### Functions ###############################
-# Import ImageMagick for Invoke-ImageTest Function (Disabled)
- . $PSScriptRoot\Private\Initialize-ImageMagik.ps1
-
-# Used to determine if a file is an image and what type of image
-. $PSScriptRoot\Private\Invoke-ImageTest.ps1
-
-# Confirm Object Import
-. $PSScriptRoot\Private\Confirm-Import.ps1
-
-# Matches items from IT Glue to Hudu and creates new items in Hudu
-. $PSScriptRoot\Private\Import-Items.ps1
-
-# Select Item Import Mode
-. $PSScriptRoot\Private\Get-ImportMode.ps1
-
-# Get Flexible Asset Layout Option
-. $PSScriptRoot\Private\Get-FlexLayoutImportMode.ps1
-
-# Fetch Items from ITGlue
-. $PSScriptRoot\Private\Import-ITGlueItems.ps1
-
-# Find migrated items
-. $PSScriptRoot\Private\Find-MigratedItem.ps1
-
-# Lookup table to upgrade from Font Awesome 4 to 5
-. $PSScriptRoot\Private\Get-FontAwesomeMap.ps1
-$FontAwesomeUpgrade = Get-FontAwesomeMap
-
-# Add Replace URL functions
-. $PSScriptRoot\Private\ConvertTo-HuduURL.ps1
-
-# Add Hudu Relations Function
-. $PSScriptRoot\Public\Add-HuduRelation.ps1
-
-# Add Timed (Noninteractive) Messages Helper
-. $PSScriptRoot\Public\Write-TimedMessage.ps1
-
-# Add numeral casting, password folder fetching, and article stub starting helpers
-. $PSScriptRoot\Public\Get-CastIfNumeric.ps1
-. $PSScriptRoot\Public\Start-ArticleStubs.ps1
-. $PSScriptRoot\Public\Get-PasswordFolders.ps1
-
-# Add migration scope helper
-. $PSScriptRoot\Public\Set-MigrationScope.ps1
-
-# Other JWT-Auth / Advanced Post-Run Imports
-. $PSScriptRoot\Public\Get-Checklists.ps1
-
-# Add String/Filename Normalization Helper, image Normalization helper
-. $PSScriptRoot\Public\Normalize-String.ps1
-. $PSScriptRoot\Public\Normalize-And-ConvertImage.ps1
-# initialization helper and field requirement helper, logging, selection helper
-. $PSScriptRoot\Public\Get-ITGFieldPopulated.ps1
-. $PSScriptRoot\Public\JWT-Auth.ps1
-. $PSScriptRoot\Public\NetworkInformation.ps1
-. $PSScriptRoot\Public\PreFlightTests.ps1
-. $PSScriptRoot\Public\ReplaceAttachmentLinks.ps1
-$JobStartTime = $JobStartTime ?? @{}
-$MigrationJobTimeline = $MigrationJobTimeline ?? [System.Collections.ArrayList]@()
-. $PSScriptRoot\Public\Timed-Job.ps1
-
-
-############################### End of Functions ###############################
-if (-not (Get-Command -Name Get-UserFlagSetup -ErrorAction SilentlyContinue)) { . $PSScriptRoot\Public\Add-OptionalFlags.ps1 }
+if ($null -eq $MigrationParallelismLimit -or $MigrationParallelismLimit -lt 2 -or $MigrationParallelismLimit -gt 16){$defaultMigrationParallelismLimit = [math]::Min(24, [math]::Max(2, ([Environment]::ProcessorCount - 1) * 2)); $MigrationParallelismLimit = [int]($MigrationParallelismLimit ?? $defaultMigrationParallelismLimit); $MigrationParallelismLimit = [math]::Min(24, [math]::Max(2, $MigrationParallelismLimit));}
+$UseFastArticleContentCommit = $UseFastArticleContentCommit ?? $true; $UseFastLabelCommit = $UseFastLabelCommit ?? $true; $UseFastAssetCommit = $UseFastAssetCommit ?? $true; $UseFastRelationCommit = $UseFastRelationCommit ?? $true; $UseFastArchiveCommit = $UseFastArchiveCommit ?? $true; $HuduFastCommitHeaders = $HuduFastCommitHeaders ?? @{}; $ParalellismSettingsInfo = Get-ParalellismSettingsInfo -MigrationParallelismLimit $MigrationParallelismLimit;
 
 ###################### Initial Setup and Confirmations ###############################
 Write-Host $InvocationWelcomeText -ForegroundColor Green
 write-host $BackupSafetyText -ForegroundColor DarkCyan
 Write-Host $LiabilityWarning -ForegroundColor Red
 
+# version checking
+$RequiredHuduVersion = [version]"2.48.0"; $DisallowedVersions = @([version]("2.37.0"));
+if ($null -eq $CurrentVersion -or $CurrentVersion -lt $RequiredHuduVersion) {
+    write-host "Current Hudu version $CurrentVersion is below the required version $RequiredHuduVersion" -ForegroundColor Red
+    Stop-ITGlueExportBootstrapJobIfRunning
+    exit 1
+}
+if ($DisallowedVersions -contains [version]($CurrentVersion)) {
+    write-host "disallowed version $($CurrentVersion); Please upgrade or downgrade if possible first." -ForegroundColor Red
+    Stop-ITGlueExportBootstrapJobIfRunning
+    exit 1
+} else {write-host "$($CurrentVersion) is allowed!" -ForegroundColor Green}
+
 # Prompt for backups, initialize modules, check versions
 $backups=$(if ($true -eq $NonInteractive) {"Y"} else {Read-Host "Y/n"})
 
-$CurrentVersion =  Set-ExternalModulesInitialized `
-        -RequiredHuduVersion ([version]"2.42.0") `
-        -DisallowedVersions @([version]"2.37.0") `
-        -HuduBaseURL $($hudubaseurl ?? $settings.HuduBaseDomain ?? $null) `
-        -HuduAPIKey $($huduapikey ?? $settings.HuduApiKey ?? $null)
-$ScriptStartTime = $(Get-Date)
-$JobStartTime = $JobStartTime ?? @{}
-$MigrationJobTimeline = $MigrationJobTimeline ?? [System.Collections.ArrayList]@()
-
 write-host "Checking your API keys to make sure they are scoped for password access" -ForegroundColor DarkCyan
-$itglueScopeOk = Test-ITGlueAPIKeyPasswordScope
+$itglueScopeCheck = Test-ITGlueAPIKeyPasswordScope -Detailed
+$itglueScopeOk = $itglueScopeCheck.Success
 $huduScopeOk = Test-HuduAPIKeyScope
 write-host "Hudu API Key Scope for Password Access: $huduScopeOk"
 write-host "IT Glue API Key Scope for Password Access: $itglueScopeOk"
 if (-not $true -eq $itglueScopeOk -or -not $true -eq $huduScopeOk) {
-    Write-Host "One or both of your API keys do not have the required scope for password access. Please update the key scopes and try again." -ForegroundColor Red
+    if (-not $itglueScopeOk -and -not $itglueScopeCheck.Determined) {
+        Write-Host "IT Glue API access could not be verified. Resolve the region, credentials, or access restriction reported above, then run the migration again." -ForegroundColor Red
+    } else {
+        Write-Host "One or both of your API keys do not have the required scope for password access. Please update the key scopes and try again." -ForegroundColor Red
+    }
+    Stop-ITGlueExportBootstrapJobIfRunning
     exit 1
 }
 
+write-host "Checking your Incoming and Existing Layouts for Possible Layout-Collision" -ForegroundColor DarkCyan
+$PreflightFlexLayouts = $null; $PreflightHuduLayouts = $null; $PreflightFlexibleTargetLayouts = @(); $PreflightITGConfigurations = $null; $PreflightConfigurationTargetLayouts = @(); $PreflightOutlierTargetLayouts = @(); $PreflightCollisionFound = $false;
+. .\public\Jobs\Check-LayoutCollisions.ps1
+if ($PreflightCollisionFound) {
+    Write-Host "Exiting before making migration changes because one or more pre-flight asset layout collision checks failed." -ForegroundColor Red
+    Stop-ITGlueExportBootstrapJobIfRunning
+    exit 1
+}
+
+if ($ITGlueExportBootstrapJob) {
+    try {
+        $ITGlueExportBootstrap = Wait-ITGlueExportBootstrapJob -Job $ITGlueExportBootstrapJob
+        $ITGlueExportPath = $ITGlueExportBootstrap.ExportPath
+        if ($environmentSettings) {
+            $environmentSettings | Add-Member -MemberType NoteProperty -Name ITGlueExportPath -Value $ITGlueExportPath -Force
+        }
+    } catch {
+        Write-Host "Automatic IT Glue export download/extract failed: $($_.Exception.Message)" -ForegroundColor Red
+        exit 1
+    }
+}
+
+$resolvedITGlueExportPath = $ITGlueExportPath ?? $environmentSettings.ITGlueExportPath ?? $settings.ITGlueExportPath
+$passwordCsvCheck = Confirm-ITGlueExportPasswordCsv `
+    -ExportPath $resolvedITGlueExportPath `
+    -PasswordsCSVOptional $passwordsCSVOptional `
+    -PasswordsCSVOptionalReason $passwordsCSVOptionalReason
+$ITGlueExportPath = $passwordCsvCheck.ExportPath
+$passwordsCSVPath = $passwordCsvCheck.PasswordsCSVPath
+$vaultedCSVPath = $passwordCsvCheck.VaultedCSVPath
+$passwordsCSVFound = $passwordCsvCheck.PasswordsCSVFound
+$overrideNoPassCSV = $passwordCsvCheck.OverrideNoPassCSV
+$VaultedPasswords = @()
+$possiblyVaultedPasswords = $false
+$uniqueVaultedOrgs = @()
+$userVaultedPasswordsDirPresent = $false
+$vaultCSVsPresent = @()
+$shouldRunVaultJob = $false
+if ($environmentSettings) {
+    $environmentSettings | Add-Member -MemberType NoteProperty -Name ITGlueExportPath -Value $ITGlueExportPath -Force
+}
+
 write-host "Checking available disk space for migration artifacts" -ForegroundColor DarkCyan
-$preflightExportPath = $settings.ITGLueExportPath ?? $environmentSettings.ITGLueExportPath ?? $ITGLueExportPath
+$preflightExportPath = $ITGlueExportPath ?? $environmentSettings.ITGlueExportPath ?? $settings.ITGlueExportPath
 $preflightTargetPath = $settings.MigrationLogs ?? $environmentSettings.MigrationLogs ?? $MigrationLogs ?? $preflightExportPath
 $diskSpaceCheck = Test-ITGlueExportDiskSpace -ExportPath $preflightExportPath -TargetPath $preflightTargetPath -BufferPercent 15 -Detailed
 Write-Host $diskSpaceCheck.Message -ForegroundColor $(if ($diskSpaceCheck.Success) { 'Green' } else { 'Red' })
@@ -127,39 +107,97 @@ if ($diskSpaceCheck.EnumerationErrorCount -gt 0) {
     Write-Warning "Could not read $($diskSpaceCheck.EnumerationErrorCount) item(s) while estimating export size. Disk space estimate may be low."
 }
 
-write-host "Checking your Incoming and Existing Layouts for Possible Layout-Collision" -ForegroundColor DarkCyan
-$PreflightFlexLayouts = $null; $PreflightHuduLayouts = $null; $PreflightFlexibleTargetLayouts = @(); $PreflightITGConfigurations = $null; $PreflightConfigurationTargetLayouts = @(); $PreflightOutlierTargetLayouts = @(); $PreflightCollisionFound = $false;
-. .\public\Check-LayoutCollisions.ps1
-if ($PreflightCollisionFound) {
-    Write-Host "Exiting before making migration changes because one or more pre-flight asset layout collision checks failed." -ForegroundColor Red
+$estimateParams = @{
+    ExportPath         = $ITGlueExportPath
+    ITGBaseURI         = $ITGAPIEndpoint
+    CommitWorkerCount  = $MigrationParallelismLimit
+}
+if ($false -eq $importPasswordFolders) {
+    $estimateParams['PasswordFolderCount'] = 0
+}
+$estimatedJobDuration = Get-ITGlueMigrationETA @estimateParams
+$estimateGeneratedAt = Get-Date
+$estimatedCompletionAt = $estimateGeneratedAt + $estimatedJobDuration
+Write-Host "Your Migration is estimated to finish some time around $estimatedCompletionAt or about $($estimatedJobDuration.TotalHours) hours from now using $($estimateParams.CommitWorkerCount) commit worker(s)"
+
+$huduCoreFeatureCheck = Test-HuduMigrationCoreFeatureAvailability `
+    -ImportCompanies $ImportCompanies `
+    -ImportLocations $ImportLocations `
+    -ImportDomains $ImportDomains `
+    -ImportConfigurations $ImportConfigurations `
+    -ImportContacts $ImportContacts `
+    -ImportFlexibleAssetLayouts $ImportFlexibleAssetLayouts `
+    -ImportFlexibleAssets $ImportFlexibleAssets `
+    -ImportArticles $ImportArticles `
+    -ImportPasswords $ImportPasswords `
+    -ImportPasswordFolders $importPasswordFolders `
+    -ImportChecklists $importChecklists `
+    -ImportConfigInterfaces $ImportConfigInterfaces `
+    -Detailed
+
+foreach ($featureCheck in @($huduCoreFeatureCheck.Features)) {
+    $status = if ($true -eq $featureCheck.Available) { 'Yes' } else { 'No' }
+    $color = if ($true -eq $featureCheck.Available) { 'Cyan' } else { 'Yellow' }
+    Write-Host "$($featureCheck.DisplayName) feature is enabled in Hudu? $status; Needed for: $($featureCheck.Reason)" -ForegroundColor $color
+}
+
+if (-not $huduCoreFeatureCheck.Success) {
+    foreach ($disabledFeature in @($huduCoreFeatureCheck.DisabledFeatures)) {
+        Write-Warning "$($disabledFeature.DisplayName) is required for $($disabledFeature.Reason), but that Hudu core feature is disabled or unavailable."
+    }
+    Write-Warning "Please have your Hudu administrator enable the necessary core features, or disable the related migration option(s), then run the migration again."
+    Stop-ITGlueExportBootstrapJobIfRunning
     exit 1
 }
 
-if ($true -eq $allowSettingFlagsAndTypes){. .\Public\Get-UserFlagPreferences.ps1} else {$allowSettingFlagsAndTypes = $false; $flagPasswordsByType = $false; $ObjectFlagMap = @{};}
+$convertStandalonePhotoArticles = $convertStandalonePhotoArticles ?? $true
+if ((Test-HuduMigrationSettingEnabled $ImportArticles) -and (Test-HuduMigrationSettingEnabled $convertStandalonePhotoArticles)) {
+    $photoFeatureAvailable = try {
+        Get-HuduFeatureAvailability -Core_Feature Photo
+    } catch {
+        Write-Warning "Could not verify Hudu Photo feature availability for standalone image article conversion: $($_.Exception.Message)"
+        $false
+    }
+
+    if ($true -ne $photoFeatureAvailable) {
+        $convertStandalonePhotoArticles = $false
+        Write-Warning "Hudu Photo feature is disabled or unavailable. Standalone image articles will remain as article attachment placeholders instead of being converted to Hudu photos."
+    } else {
+        Write-Host "Photo feature is enabled in Hudu? Yes; Needed for: standalone image article conversion" -ForegroundColor Cyan
+    }
+}
+
+if ($true -eq $allowSettingFlagsAndTypes){. .\Public\Jobs\Get-UserFlagPreferences.ps1} else {$allowSettingFlagsAndTypes = $false; $flagPasswordsByType = $false; $ObjectFlagMap = @{};}
 
 if ($backups -notin @("Y", "y")) {
     Write-Host "Please take a backup and run the script again"
     exit 1
 }
 
-    if (Test-Path -Path "$MigrationLogs") {
-        if (-not ([string]::IsNullOrEmpty($guiSettingsDir)) -and (test-path $guiSettingsDir)){
-            Write-Host "Settings loaded from frontend, skipping path checks for logs/errors dir. Migration log dir was set to: $MigrationLogs; Gui settings at $guiSettingsDir" -ForegroundColor Green
-        } elseif ($ResumePrevious -eq $true) {
-            Write-Host "A previous attempt has been found job will be resumed from the last successful section" -ForegroundColor Green
-            $ResumeFound = $true
-        } else {
-            Write-Host "A previous attempt has been found, resume is disabled so this will be lost, if you haven't reverted to a snapshot, a resume is recommended" -ForegroundColor Red
-            Write-TimedMessage -Timeout 12 -Message "Press any key to continue or ctrl + c to quit and edit the ResumePrevious setting" -DefaultResponse "proceed with new migration, do not resume"
-            $ResumeFound = $false
-        }
+
+$ResumeFound = $false
+if (Test-Path -LiteralPath $MigrationLogs -PathType Container) {
+    $hasSavedMigrationLogs = Test-MigrationRunLogs $MigrationLogs
+    if (-not $hasSavedMigrationLogs) {
+        Write-Host "New migration log directory: $MigrationLogs" -ForegroundColor Green
+    } elseif ($ResumePrevious -eq $true) {
+        Write-Host "A previous attempt has been found job will be resumed from the last successful section" -ForegroundColor Green
+        $ResumeFound = $true
     } else {
-        Write-Host "No previous runs found creating log directory"
-        $null = New-Item "$MigrationLogs" -ItemType "directory"
+        Write-Host "A previous attempt has been found, resume is disabled so this will be lost, if you haven't reverted to a snapshot, a resume is recommended" -ForegroundColor Red
+        Write-TimedMessage -Timeout 12 -Message "Press any key to continue or ctrl + c to quit and edit the ResumePrevious setting" -DefaultResponse "proceed with new migration, do not resume"
         $ResumeFound = $false
     }
+} else {
+    Write-Host "No previous runs found creating log directory"
+    $null = New-Item "$MigrationLogs" -ItemType "directory"
+    $ResumeFound = $false
+}
 
-
+$ScriptStartTime = $(Get-Date)
+Write-Host "Safety Tests have passed! Starting migration $ScriptStartTime"
+$JobStartTime = $JobStartTime ?? @{}
+$MigrationJobTimeline = $MigrationJobTimeline ?? [System.Collections.ArrayList]@()
 
 # Setup some variables
 $MatchedInterfaces = [System.Collections.ArrayList]@()
@@ -167,61 +205,8 @@ $ManualActions = [System.Collections.ArrayList]@()
 $MergedOrganizationSettings = @{Types        = @(); TargetCompany = $null;}; $ITGLocationsHashTable = @{};
 $MatchedPasswordFolders = $MatchedPasswordFolders ?? @(); $preloadedPassFolders = $preloadedPassFolders ?? @{}; $ITGlueSSLCerts = @(); $objectFlagMap = $objectFlagMap ?? @{};
 $MatchedChecklists = $MatchedChecklists ?? @(); $ITGlueRawChecklists = $ITGlueRawChecklists ?? @(); $ITglueChecklists = $ITglueChecklists ?? [System.Collections.ArrayList]@(); 
-$ErroredItemsFolder = if ($ErroredItemsFolder) {$ErroredItemsFolder} else {(Get-EnsuredPath -path $(join-path $(Resolve-Path .).path "debug"))}
-
-function Get-HuduLocationAssetTagValue {
-    param(
-        [AllowNull()]
-        $ITGLocationId
-    )
-
-    if ([string]::IsNullOrWhiteSpace([string]$ITGLocationId)) {
-        return $null
-    }
-
-    $matchedLocation = $ITGLocationsHashTable["$ITGLocationId"]
-    if ($null -eq $matchedLocation) {
-        return $null
-    }
-
-    $huduLocationId = $matchedLocation.HuduID ?? $matchedLocation.id
-    if ([string]::IsNullOrWhiteSpace([string]$huduLocationId)) {
-        return $null
-    }
-
-    $locationName = $matchedLocation.Name ?? $matchedLocation.name
-    return @([pscustomobject]@{
-        id   = $huduLocationId
-        name = $locationName
-    }) | ConvertTo-Json -AsArray -Compress | Out-String
-}
-
-function Add-HuduLocationAssetTagLayoutField {
-    param(
-        [Parameter(Mandatory)]
-        [ref]$AssetLayoutFields,
-
-        [Parameter(Mandatory)]
-        [int]$Position,
-
-        [Parameter(Mandatory)]
-        [string]$LayoutName
-    )
-
-    if ($null -eq $LocationLayout -or [string]::IsNullOrWhiteSpace([string]$LocationLayout.ID)) {
-        Write-Host "Skipping Location AssetTag field in $LayoutName because no Hudu location layout was found." -ForegroundColor Yellow
-        return $false
-    }
-
-    $AssetLayoutFields.Value += @{
-        label        = 'Location'
-        field_type   = 'AssetTag'
-        show_in_list = 'false'
-        linkable_id  = $LocationLayout.ID
-        position     = $Position
-    }
-    return $true
-}
+$errorsfolder = if ($errorsfolder) {$errorsfolder} else {(Get-EnsuredPath -path $(join-path $(Resolve-Path .).path "debug"))}
+try {$migrationrecord = Set-MigrationRecord} catch {}
 
 ############################### Companies ###############################
 
@@ -273,26 +258,40 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")) {
     $ITGCompaniesHashTable = @{}
 
 
+    Write-Host "Matching $($ITGCompanies.Count) IT Glue companies using a normalized Hudu company name lookup" -ForegroundColor Cyan
     $nameTracker = @{}
+    $HuduCompanyNameLookup = New-HuduCompanyNameLookup -Companies @($HuduCompanies)
+    $internalCompanyNameKey = Get-HuduCompanyNameKey $InternalCompany
+    $reservedCompanyNames = @{}
+    foreach ($sourceCompany in $ITGCompanies) {
+        $reservedCompanyNames[(Get-HuduCompanyNameKey $sourceCompany.attributes.name)] = $true
+    }
     $MatchedCompanies = foreach ($itgcompany in $ITGCompanies) {
         $originalName = $itgcompany.attributes.name
+        $nameKey = Get-HuduCompanyNameKey $originalName
+        if (-not $nameKey) { throw "IT Glue organization $($itgcompany.id) has a blank company name." }
 
-        # Create a unique name if it's already been seen
-        if ($nameTracker.ContainsKey($originalName)) {
-            $nameTracker[$originalName]++
-            $uniqueName = "$originalName-$($nameTracker[$originalName])"
-        } else {
-            $nameTracker[$originalName] = 0
-            $uniqueName = $originalName
+        # Allocate duplicate suffixes using the same comparison as matching.
+        # Also reserve actual source names so A, A, A-1 cannot both become A-1.
+        $uniqueName = $originalName
+        $uniqueKey = $nameKey
+        $suffix = 0
+        if ($nameTracker.ContainsKey($uniqueKey)) {
+            do {
+                $suffix++
+                $uniqueName = "$($originalName.TrimEnd())-$suffix"
+                $uniqueKey = Get-HuduCompanyNameKey $uniqueName
+            } while ($nameTracker.ContainsKey($uniqueKey) -or $reservedCompanyNames.ContainsKey($uniqueKey))
         }
-
-        $HuduCompany = $HuduCompanies | where-object { $_.name -eq $itgcompany.attributes.name }
+        $nameTracker[$uniqueKey] = $true
 
         if ($MergedOrganizationSettings.Types -contains "$($itgcompany.attributes.'organization-type-name')"){
             $HuduCompany = $MergedOrganizationSettings.TargetCompany
+        } else {
+            $HuduCompany = Find-HuduCompanyNameMatch -Name $uniqueName -Lookup $HuduCompanyNameLookup
         }
 
-        $intCompany = $InternalCompany -eq $originalName
+        $intCompany = $internalCompanyNameKey -ceq $nameKey
 
         if ($HuduCompany) {
             [PSCustomObject]@{
@@ -322,16 +321,24 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")) {
         $ITGCompaniesHashTable[$ITGC.itgid] = $ITGC
     }
     # Check if the internal company was found and that there was only 1 of them
-    $PrimaryCompany = $MatchedCompanies | Sort-Object CompanyName | Where-Object { $_.InternalCompany -eq $true } | Select-Object CompanyName
+    $PrimaryCompany = @($MatchedCompanies | Where-Object { $null -ne $_ -and $_.InternalCompany -eq $true } | Sort-Object CompanyName)
 
-    if (($PrimaryCompany | measure-object).count -ne 1 -and -not ($PlaceInternalDocsInInternalCompany ?? $false)) {
-        Write-Host "A single Internal Company was not found please run the script again and check the company name entered exactly matches what is in ITGlue" -foregroundcolor red
-        exit 1
+    if ($PrimaryCompany.Count -ne 1 -and -not ($PlaceInternalDocsInInternalCompany ?? $false)) {
+        try {
+            $PrimaryCompany = @(Resolve-InternalCompany -Companies $MatchedCompanies -InternalCompany $InternalCompany -NonInteractive:($NonInteractive ?? $false))
+        } catch {
+            Write-Host $_.Exception.Message -ForegroundColor Red
+            exit 1
+        }
     }
 
     # Lets confirm it is the correct one
-    Write-Host "Your Internal Company has been matched to: $(($MatchedCompanies | Sort-Object CompanyName | Where-Object {$_.InternalCompany -eq $true} | Select-Object CompanyName).companyname) in IT Glue. $(if ($true -eq $PlaceInternalDocsInInternalCompany){'The articles under this company will stay in that company in Hudu'} else {'The articles under this company will be migrated to the Global KB in Hudu'})" -ForegroundColor Green
-    if ($true -eq $PlaceInternalDocsInInternalCompany){Write-TimedMessage -Message "Internal Company Correct? Press Return to continue or CTRL+C to quit if this is not correct" -Timeout 12 -DefaultResponse "Assuming found match on '$(($MatchedCompanies | Sort-Object CompanyName | Where-Object {$_.InternalCompany -eq $true} | Select-Object CompanyName).companyname)' is correct."}
+    if ($PrimaryCompany.Count -eq 1) {
+        Write-Host "Your Internal Company has been matched to: $($PrimaryCompany[0].CompanyName) in IT Glue. $(if ($true -eq $PlaceInternalDocsInInternalCompany){'The articles under this company will stay in that company in Hudu'} else {'The articles under this company will be migrated to the Global KB in Hudu'})" -ForegroundColor Green
+        if ($true -eq $PlaceInternalDocsInInternalCompany){Write-TimedMessage -Message "Internal Company Correct? Press Return to continue or CTRL+C to quit if this is not correct" -Timeout 12 -DefaultResponse "Assuming found match on '$($PrimaryCompany[0].CompanyName)' is correct."}
+    } else {
+        Write-Host 'Internal company matching is optional when documents stay under their companies in Hudu.' -ForegroundColor Green
+    }
 
     Write-Host "Matched Companies (Already exist so will not be migrated)"
     $MatchedCompanies | Sort-Object CompanyName | Where-Object { $_.Matched -eq $true } | Select-Object CompanyName | Format-Table
@@ -364,7 +371,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")) {
                 Confirm-Import -ImportObjectName $($unmatchedcompany.CompanyName) -ImportObject $unmatchedcompany -ImportSetting $importCOption
 						
                 Write-Host "Starting $($unmatchedcompany.CompanyName)"
-                $PrimaryLocation = $ITGLocations | Where-Object { $unmatchedcompany.ITGID -eq $_.attributes."organization-id" -and $_.attributes.primary -eq $true }
+                $PrimaryLocation = @($ITGLocations | Where-Object { $unmatchedcompany.ITGID -eq $_.attributes."organization-id" -and $_.attributes.primary -eq $true })
                 
                 #Check for alerts in ITGlue on the organization
                 if ($ITGlueAlert = $unmatchedcompany.ITGCompanyObject.attributes.alert) {
@@ -373,10 +380,14 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")) {
                     $CompanyNotes = $unmatchedcompany.ITGCompanyObject.attributes."quick-notes"
                 }
 
-                if ($PrimaryLocation -and $PrimaryLocation.count -eq 1) {
-                    $CompanySplat = @{
-                        "name"           = $($unmatchedcompany.CompanyName)
-                        "nickname"       = $unmatchedcompany.ITGCompanyObject.attributes."short-name"
+                $CompanySplat = @{
+                    "name"        = $unmatchedcompany.CompanyName
+                    "nickname"    = $unmatchedcompany.ITGCompanyObject.attributes."short-name"
+                    "notes"       = $CompanyNotes
+                    "CompanyType" = $unmatchedcompany.ITGCompanyObject.attributes.'organization-type-name'
+                }
+                if ($PrimaryLocation.count -eq 1) {
+                    $CompanySplat += @{
                         "address_line_1" = $PrimaryLocation.attributes."address-1"
                         "address_line_2" = $PrimaryLocation.attributes."address-2"
                         "city"           = $PrimaryLocation.attributes.city
@@ -385,23 +396,25 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")) {
                         "country_name"   = $PrimaryLocation.attributes."country-name"
                         "phone_number"   = $PrimaryLocation.attributes.phone
                         "fax_number"     = $PrimaryLocation.attributes.fax
-                        "notes"          = $CompanyNotes
-                        "CompanyType"    = $unmatchedcompany.ITGCompanyObject.attributes.'organization-type-name'
                     }
-                    $HuduNewCompany = (New-HuduCompany @CompanySplat).company
-                    $CompaniesMigrated = $CompaniesMigrated + 1
                 } else {
                     Write-Host "No Location Found, creating company without address details"
-                    $HuduNewCompany = (New-HuduCompany -name $($unmatchedcompany.CompanyName) -nickname $unmatchedcompany.ITGCompanyObject.attributes."short-name" -notes $CompanyNotes -CompanyType $unmatchedcompany.attributes.'organization-type-name').company
-                    $CompaniesMigrated = $CompaniesMigrated + 1
                 }
 
+                $HuduNewCompany = $null
+                $companyResult = New-HuduMigrationCompany -CompanySplat $CompanySplat -CompanyLookup $HuduCompanyNameLookup
+                $HuduNewCompany = $companyResult.Company
                 $unmatchedcompany.matched = $true
                 $unmatchedcompany.HuduID = $HuduNewCompany.id
                 $unmatchedcompany.HuduCompanyObject = $HuduNewCompany
-                $unmatchedcompany.Imported = "Created-By-Script"
-			
-                Write-host "$($unmatchedcompany.CompanyName) Has been created in Hudu"
+                $unmatchedcompany.Imported = if ($companyResult.Created) { 'Created-By-Script' } else { 'Pre-Existing' }
+                $HuduCompanies = @($HuduCompanies) + @($HuduNewCompany)
+                if ($companyResult.Created) {
+                    $CompaniesMigrated = $CompaniesMigrated + 1
+                    Write-host "$($unmatchedcompany.CompanyName) Has been created in Hudu"
+                } else {
+                    Write-Host "$($unmatchedcompany.CompanyName) matched to existing Hudu company ID $($HuduNewCompany.id)"
+                }
                 Write-Host ""
             }
 		
@@ -423,12 +436,14 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")) {
 
 
 }
+$PrimaryCompany = @($MatchedCompanies | Where-Object { $null -ne $_ -and $_.InternalCompany -eq $true })
+if ($PrimaryCompany.Count -eq 1) { $InternalCompany = $PrimaryCompany[0].CompanyName }
 $CompaniesToMigrate = $MatchedCompanies | Sort-Object CompanyName | Where-Object { $_.Matched -eq $true }
 $HuduCompanies = Get-HuduCompanies
 
 if (-not ([string]::IsNullOrWhiteSpace($ItglueJWT)) -and ($true -eq $importPasswordFolders -or $true -eq $importChecklists)) {
     Write-Host "Since you have provided a JWT token and have checklist or password folder import enabled, we will preload these items from ITGlue before your credential becomes stale." -ForegroundColor Green
-    . $PSScriptRoot\Public\Preload-JWTOnlyItems.ps1
+    . $PSScriptRoot\Public\Jobs\Preload-JWTOnlyItems.ps1
 }
 
 ############################### Locations ###############################
@@ -445,78 +460,9 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Locations.json")) {
             -or ($itgimport.attributes.primary -eq $true -and $HuduPrimaryLocationNames -contains $_.name -and $_.company_id -eq $itgimport.HuduCompanyId) }
 
     $LocImportEnabled = $ImportLocations
-
     $LocMigrationName = "Locations"
+    $LocAssetLayoutFields = New-MigrationLayoutFields -LayoutType Locations
 
-
-    $LocAssetLayoutFields = @(
-        @{
-            label        = 'Address 1'
-            field_type   = 'Text'
-            show_in_list = 'true'
-            position     = 1
-        },
-        @{
-            label        = 'Address 2'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 2
-        },
-        @{
-            label        = 'City'
-            field_type   = 'Text'
-            show_in_list = 'true'
-            position     = 3
-        },
-        @{
-            label        = 'Postal Code'
-            field_type   = 'Text'
-            show_in_list = 'true'
-            position     = 4
-        },
-        @{
-            label        = 'Region'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 5
-        },
-        @{
-            label        = 'Country'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 6
-        },
-        @{
-            label        = 'Phone'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 7
-        },
-        @{
-            label        = 'Fax'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 8
-        },
-        @{
-            label        = 'Notes'
-            field_type   = 'RichText'
-            show_in_list = 'false'
-            position     = 9
-        },
-        @{
-            label        = 'ITG Date Created'
-            field_type   = 'Date'
-            show_in_list = 'true'
-            position     = 10
-        },
-        @{
-            label        = 'ITG Date Last Updated'
-            field_type   = 'Date'
-            show_in_list = 'true'
-            position     = 11
-        }
-    )
     if ($settings.IncludeITGlueID -and $true -eq $settings.IncludeITGlueID){
         $LocAssetLayoutFields+=@{
             label        = 'ITGlue ID'
@@ -572,15 +518,40 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Locations.json")) {
 
     # Save the results to resume from if needed
     $($MatchedLocations ?? @()) | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\Locations.json"
+    # add labels for primary locations
+    $primaryLocations = $matchedlocations | Where-Object { $_.ITGObject.attributes.primary -eq $true -and $null -ne $_.HuduObject -and $null -ne $_.HuduObject.Id }
+    if ($primaryLocations -and $primaryLocations.count -gt 0) {
+        $LocationLabelTypeCache = @{}
+        $LocationLabelRequests = foreach ($primaryLocation in $primaryLocations) {
+            [pscustomobject]@{
+                LabelName  = "Primary $LocImportAssetLayoutName"
+                RecordType = 'Asset'
+                RecordId   = $primaryLocation.HuduObject.id
+                RecordName = $primaryLocation.Name
+            }
+        }
+        $LocationLabelResults = Add-HuduMigrationLabels -Labels @($LocationLabelRequests) -LabelTypeCache $LocationLabelTypeCache -ThrottleLimit $MigrationParallelismLimit -UseFastLabelCommit $UseFastLabelCommit -CustomHeaders $HuduFastCommitHeaders
+        $LocationLabelResults | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\LocationLabels.json"
+    } else {
+        $primaryLocations = @()
+        $LocationLabelResults = @()
+    }
+
+
+    $LocationLayout = Get-HuduAssetLayouts -name $LocImportAssetLayoutName
+    if ($null -ne $LocationLayout -and $null -ne $LocationLayout.id) {
+        try {set-huduassetlayout -id $LocationLayout.id -isLocation $true} catch {}
+    }
+
+
     Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Locations Migrated Continue?"  -DefaultResponse "continue to Websites, please."
 
 }
-
+Start-PreloadedRelationDataJob -RelationType Locations -ItgObjects @($MatchedLocations) -ITGKey $ITGKey -ITGAPIEndpoint $ITGAPIEndpoint -MigrationLogs $MigrationLogs -ScriptRoot (Join-Path $PSScriptRoot 'Public') -Force:($ResumeFound -ne $true) | Out-Null
 $ITGLocationsHashTable = @{}
 foreach ($ITGL in $($MatchedLocations ?? @())) {
     $ITGLocationsHashTable["$($ITGL.itgid)"] = $ITGL
 }
-$LocationLayout = Get-HuduAssetLayouts -name $LocImportAssetLayoutName
 
 ############################### Websites ###############################
 
@@ -683,7 +654,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Websites.json")) {
         if ($UnmappedWebsiteCount -eq 0) {
             Write-Host "All $MigrationName matched, no migration required" -foregroundcolor green
         } else {
-            Write-TimedMessage -Timeout 12 -Message "Warning Import Websites is set to disabled so the above unmatched Websites will not have data migrated... Press any key to continue or CTRL+C to quit"  -DefaultResponse "continue and wrap-up Websites, please."
+            Write-TimedMessage -Timeout 3 -Message "Warning Import Websites is set to disabled so the above unmatched Websites will not have data migrated... Press any key to continue or CTRL+C to quit"  -DefaultResponse "continue and wrap-up Websites, please."
         }
     }
 
@@ -726,153 +697,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
         Write-Host "configurations scoped... $OriginalConfigurationCount => $($ITGConfigurations.count)"
     }
 
-    $ConfigAssetLayoutFields = @(
-        @{
-            label        = 'Hostname'
-            field_type   = 'Text'
-            show_in_list = 'true'
-            position     = 1
-        },
-        @{
-            label        = 'Primary IP'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 2
-        },
-        @{
-            label        = 'MAC Address'
-            field_type   = 'Text'
-            show_in_list = 'true'
-            position     = 3
-        },
-        @{
-            label        = 'Default Gateway'
-            field_type   = 'Text'
-            show_in_list = 'true'
-            position     = 4
-        },
-        @{
-            label        = 'Serial Number'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 5
-        },
-        @{
-            label        = 'Asset Tag'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 6
-        },
-        @{
-            label        = 'Position'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 7
-        },
-        @{
-            label        = 'Installed By'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 8
-        },
-        @{
-            label        = 'Purchased By'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 9
-        },
-        @{
-            label        = 'Notes'
-            field_type   = 'RichText'
-            show_in_list = 'false'
-            position     = 10
-        },
-        @{
-            label        = 'Operating System Notes'
-            field_type   = 'RichText'
-            show_in_list = 'false'
-            position     = 11
-        },
-        @{
-            label        = 'Warranty Expires At'
-            field_type   = 'Date'
-            expiration   = 'true'
-            show_in_list = 'false'
-            position     = 12
-        },
-        @{
-            label        = 'Installed At'
-            field_type   = 'Date'
-            show_in_list = 'false'
-            position     = 13
-        },
-        @{
-            label        = 'Purchased At'
-            field_type   = 'Date'
-            show_in_list = 'false'
-            position     = 14
-        },
-        @{
-            label        = 'Configuration Type Name'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 15
-        },
-        @{
-            label        = 'Configuration Type Kind'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 16
-        },
-        @{
-            label        = 'Configuration Status Name'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 17
-        },
-        @{
-            label        = 'Manufacturer Name'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 18
-        },
-        @{
-            label        = 'Model ID'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 19
-        },
-        @{
-            label        = 'Operating System Name'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 20
-        },
-        @{
-            label        = 'Model Name'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 22
-        },
-        @{
-            label        = 'Contact Name'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 23
-        },
-        @{
-            label        = 'ITG Date Created'
-            field_type   = 'Date'
-            show_in_list = 'true'
-            position     = 24
-        },
-        @{
-            label        = 'ITG Date Last Updated'
-            field_type   = 'Date'
-            show_in_list = 'true'
-            position     = 25
-        }
-    )
+    $ConfigAssetLayoutFields = New-MigrationLayoutFields -LayoutType Configurations
     $null = Add-HuduLocationAssetTagLayoutField -AssetLayoutFields ([ref]$ConfigAssetLayoutFields) -Position 21 -LayoutName $ConfigImportAssetLayoutName
     $ConfigHuduItemFilter = { ($_.name -eq $itgimport.attributes.name -and $_.company_id -eq $itgimport.HuduCompanyId) }
 	
@@ -902,7 +727,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
             'configuration type name'   = $unmatchedImport."ITGObject".attributes."configuration-type-name"
             'configuration type kind'   = $unmatchedImport."ITGObject".attributes."configuration-type-kind"
             'manufacturer name'  		= $unmatchedImport."ITGObject".attributes."manufacturer-name"			
-            'configuration status_name' = $unmatchedImport."ITGObject".attributes."configuration-status-name"
+            # 'configuration status_name' = $unmatchedImport."ITGObject".attributes."configuration-status-name"
             'operating system name'     = $unmatchedImport."ITGObject".attributes."operating-system-name"
             'model name'                = $unmatchedImport."ITGObject".attributes."model-name"
             'contact name'              = $unmatchedImport."ITGObject".attributes."contact-name"
@@ -936,7 +761,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
             'configuration type name'   = $unmatchedImport."ITGObject".attributes."configuration-type-name"
             'configuration type kind'   = $unmatchedImport."ITGObject".attributes."configuration-type-kind"
             'manufacturer name'  		= $unmatchedImport."ITGObject".attributes."manufacturer-name"			
-            'configuration status_name' = $unmatchedImport."ITGObject".attributes."configuration-status-name"
+            # 'configuration status_name' = $unmatchedImport."ITGObject".attributes."configuration-status-name"
             'operating system name'     = $unmatchedImport."ITGObject".attributes."operating-system-name"
             'model name'                = $unmatchedImport."ITGObject".attributes."model-name"
             'contact name'              = $unmatchedImport."ITGObject".attributes."contact-name"
@@ -983,7 +808,11 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
 
             Write-Host "Processing $ConfigType"
 
-            $ParsedITGConfigs = $ITGConfigurations | Where-Object { $_.attributes."configuration-type-name" -eq $ConfigType }
+            $ParsedITGConfigs = @($ITGConfigurations | Where-Object { $_.attributes."configuration-type-name" -eq $ConfigType })
+            if ($ParsedITGConfigs.Count -eq 0) {
+                Write-Host "Skipping configuration layout '$($ConfigurationPrefix)$($ConfigType)' because it has no configurations in scope." -ForegroundColor Yellow
+                continue
+            }
 
             $ConfigMigrationName = "$($ConfigurationPrefix)$($ConfigType)"
             $ConfigImportAssetLayoutName = "$($ConfigurationPrefix)$($ConfigType)"
@@ -991,7 +820,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
             $ConfigImportSplat = @{
                 AssetFieldsMap        = $ConfigAssetFieldsMap
                 AssetLayoutFields     = $ConfigAssetLayoutFields
-                ImportIcon            = $ConfigImportIcon
+                ImportIcon            = "$(find-fontawesomeicon -search "$ConfigType")"
                 ImportEnabled         = $ConfigImportEnabled
                 HuduItemFilter        = $ConfigHuduItemFilter
                 ImportAssetLayoutName = $ConfigImportAssetLayoutName
@@ -1015,13 +844,32 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
         exit 1
     }
 
-
-
     # Save the results to resume from if needed
     $MatchedConfigurations | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\Configurations.json"
+    $ConfigLabelTypeCache = @{}
+    $ConfigurationLabelRequests = @()
+    foreach ($configurationstatus in $( $($MatchedConfigurations | Where-Object { $null -ne $_.HuduObject -and -not ([string]::IsNullOrWhiteSpace([string]$_.itgobject.attributes.'configuration-status-name')) -and $null -ne $_.HuduObject.id }).itgobject.attributes.'configuration-status-name' | Select-Object -Unique)) {
+        $configurationStatusColor = if ($configurationstatus -ilike "active*") { 'green' } elseif ($configurationstatus -ilike "inactive*") { 'red' } else { "$(Get-RandomHexColor)" }
+        foreach ($ConfigLabel in $($MatchedConfigurations | Where-Object { $_.Itgobject.attributes.'configuration-status-name' -ieq $configurationstatus -and $null -ne $_.HuduObject -and $null -ne $_.HuduObject.id })) {
+            $ConfigurationLabelRequests += [pscustomobject]@{
+                LabelName  = $configurationstatus
+                RecordType = 'Asset'
+                RecordId   = $ConfigLabel.HuduObject.id
+                RecordName = $ConfigLabel.Name
+                Color      = $configurationStatusColor
+            }
+        }
+    }
+    if ($null -ne $ConfigurationLabelRequests -and $ConfigurationLabelRequests.Count -gt 0) {
+        $ConfigurationLabelResults = Add-HuduMigrationLabels -Labels @($ConfigurationLabelRequests) -LabelTypeCache $ConfigLabelTypeCache -ThrottleLimit $MigrationParallelismLimit -UseFastLabelCommit $UseFastLabelCommit -CustomHeaders $HuduFastCommitHeaders
+        $ConfigurationLabelResults | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\ConfigurationLabels.json"
+    } else {
+        Write-Host "No configuration labels to add, skipping labels for configs."; $ConfigurationLabelResults = @();
+    }
     Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Configurations Migrated Continue?"  -DefaultResponse "continue to Contacts, please."
 
 }
+Start-PreloadedRelationDataJob -RelationType Configs -ItgObjects @($MatchedConfigurations) -ITGKey $ITGKey -ITGAPIEndpoint $ITGAPIEndpoint -MigrationLogs $MigrationLogs -ScriptRoot (Join-Path $PSScriptRoot 'Public') -Force:($ResumeFound -ne $true) | Out-Null
 
 
 ############################### Contacts ###############################
@@ -1049,73 +897,10 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Contacts.json")) {
     }
 
     $ConHuduItemFilter = { ($_.name -eq $itgimport.attributes.name -and $_.company_id -eq $itgimport.HuduCompanyId) }
-
     $ConImportEnabled = $ImportContacts
-
     $ConMigrationName = "Contacts"
+    $ConAssetLayoutFields = New-MigrationLayoutFields -LayoutType Contacts
 
-    $ConAssetLayoutFields = @(
-        @{
-            label        = 'First Name'
-            field_type   = 'Text'
-            show_in_list = 'true'
-            position     = 1
-        },
-        @{
-            label        = 'Last Name'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 2
-        },
-        @{
-            label        = 'Title'
-            field_type   = 'Text'
-            show_in_list = 'true'
-            position     = 3
-        },
-        @{
-            label        = 'Contact Type'
-            field_type   = 'Text'
-            show_in_list = 'true'
-            position     = 4
-        },
-        @{
-            label        = 'Important'
-            field_type   = 'Text'
-            show_in_list = 'false'
-            position     = 6
-        },
-        @{
-            label        = 'Notes'
-            field_type   = 'RichText'
-            show_in_list = 'false'
-            position     = 7
-        },
-        @{
-            label        = 'Emails'
-            field_type   = 'RichText'
-            show_in_list = 'false'
-            position     = 8
-        },
-        @{
-            label        = 'Phones'
-            field_type   = 'RichText'
-            show_in_list = 'false'
-            position     = 9
-        },
-        @{
-            label        = 'ITG Date Created'
-            field_type   = 'Date'
-            show_in_list = 'true'
-            position     = 10
-        }    
-        @{
-            label        = 'ITG Date Last Updated'
-            field_type   = 'Date'
-            show_in_list = 'true'
-            position     = 11
-        }
-    )
     $null = Add-HuduLocationAssetTagLayoutField -AssetLayoutFields ([ref]$ConAssetLayoutFields) -Position 5 -LayoutName $ConImportAssetLayoutName
     if ($settings.IncludeITGlueID -and $true -eq $settings.IncludeITGlueID){
         $ConAssetLayoutFields+=@{
@@ -1123,46 +908,28 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Contacts.json")) {
             field_type   = 'Text'
             show_in_list = 'false'
             position     = 502}
-        $ConAssetFieldsMap = {
-            $AssetFields = @{
+    }
+    $ConAssetFieldsMap = {
+        $ContactCommunicationFields = Get-HuduContactCommunicationFields -Attributes $unmatchedImport."ITGObject".attributes
+        $AssetFields = @{
             'first name'   = $unmatchedImport."ITGObject".attributes."first-name"
             'last name'    = $unmatchedImport."ITGObject".attributes."last-name"
             'title'        = $unmatchedImport."ITGObject".attributes."title"
             'contact type' = $unmatchedImport."ITGObject".attributes."contact-type-name"
-            'important'    = $unmatchedImport."ITGObject".attributes."important"
-            'notes'        = $unmatchedImport."ITGObject".attributes."notes"
-            'emails'       = $unmatchedImport."ITGObject".attributes."contact-emails" | convertto-html -fragment | out-string
-            'phones'       = $unmatchedImport."ITGObject".attributes."contact-phones" | convertto-html -fragment | out-string
-            'ITG Date Created'   = $unmatchedImport."ITGObject".attributes."created-at"
-            'ITG Date Last Updated'   = $unmatchedImport."ITGObject".attributes."updated-at"
-            'ITGlue ID'    = $unmatchedImport."ITGObject".id
-            }
-            $LocationAssetTagValue = Get-HuduLocationAssetTagValue -ITGLocationId $unmatchedImport."ITGObject".attributes.'location-id'
-            if ($LocationAssetTagValue) {
-                $AssetFields['location'] = $LocationAssetTagValue
-            }
-            $AssetFields
-        }
-    } else {
-        $ConAssetFieldsMap = {
-            $AssetFields = @{
-            'first name'   = $unmatchedImport."ITGObject".attributes."first-name"
-            'last name'    = $unmatchedImport."ITGObject".attributes."last-name"
-            'title'        = $unmatchedImport."ITGObject".attributes."title"
-            'contact type' = $unmatchedImport."ITGObject".attributes."contact-type-name"
-            'important'    = $unmatchedImport."ITGObject".attributes."important"
-            'notes'        = $unmatchedImport."ITGObject".attributes."notes"
-            'emails'       = $unmatchedImport."ITGObject".attributes."contact-emails" | convertto-html -fragment | out-string
-            'phones'       = $unmatchedImport."ITGObject".attributes."contact-phones"	| convertto-html -fragment | out-string
+            'notes'        = $ContactCommunicationFields.notes
+            'emails'       = $ContactCommunicationFields.emails
+            'phones'       = $ContactCommunicationFields.phones
             'ITG Date Created'   = $unmatchedImport."ITGObject".attributes."created-at"
             'ITG Date Last Updated'   = $unmatchedImport."ITGObject".attributes."updated-at"        
-            }
-            $LocationAssetTagValue = Get-HuduLocationAssetTagValue -ITGLocationId $unmatchedImport."ITGObject".attributes.'location-id'
-            if ($LocationAssetTagValue) {
-                $AssetFields['location'] = $LocationAssetTagValue
-            }
-            $AssetFields
         }
+        if ($settings.IncludeITGlueID -and $true -eq $settings.IncludeITGlueID) {
+            $AssetFields['ITGlue ID'] = $unmatchedImport."ITGObject".id
+        }
+        $LocationAssetTagValue = Get-HuduLocationAssetTagValue -ITGLocationId $unmatchedImport."ITGObject".attributes.'location-id'
+        if ($LocationAssetTagValue) {
+            $AssetFields['location'] = $LocationAssetTagValue
+        }
+        $AssetFields
     }
 
     $ConImportSplat = @{
@@ -1182,12 +949,27 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Contacts.json")) {
     $MatchedContacts = Import-Items @ConImportSplat
 
     Write-Host "Contacts Complete"
-
-    # Save the results to resume from if needed
     $MatchedContacts | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\Contacts.json"
+    $ContactLabelTypeCache = @{}
+    $ContactLabelRequests = foreach ($importantContact in $($MatchedContacts | Where-Object { $_.ITGObject.attributes.important -eq $true -and $null -ne $_.HuduObject -and $null -ne $_.HuduObject.id })) {
+        [pscustomobject]@{
+            LabelName  = "Important $ConImportAssetLayoutName"
+            RecordType = 'Asset'
+            RecordId   = $importantContact.HuduObject.id
+            RecordName = $importantContact.Name
+        }
+    }
+    if ($null -ne $ContactLabelRequests -and $ContactLabelRequests.Count -gt 0) {
+        $ContactLabelResults = Add-HuduMigrationLabels -Labels @($ContactLabelRequests) -LabelTypeCache $ContactLabelTypeCache -ThrottleLimit $MigrationParallelismLimit -UseFastLabelCommit $UseFastLabelCommit -CustomHeaders $HuduFastCommitHeaders
+        $ContactLabelResults | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\ContactLabels.json"
+    } else {
+        write-host "Skipping labels for contacts- none present."; $ContactLabelResults = @()
+    }
     Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Contacts Migrated Continue?"  -DefaultResponse "continue to Flexible Asset Layouts, please."
 
 }
+Start-PreloadedRelationDataJob -RelationType Contacts -ItgObjects @($MatchedContacts) -ITGKey $ITGKey -ITGAPIEndpoint $ITGAPIEndpoint -MigrationLogs $MigrationLogs -ScriptRoot (Join-Path $PSScriptRoot 'Public') -Force:($ResumeFound -ne $true) | Out-Null
+
 
 	
 ############################### Flexible Asset Layouts and Assets ###############################
@@ -1223,7 +1005,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
     # Match to existing layouts
     $MatchedLayouts = foreach ($ITGLayout in $FlexLayouts) {
         if ($skipIntegratorLayouts -and $true -eq $skipIntegratorLayouts){
-            if ("$($ITGLayout.attributes.name)" -ilike "*(auto)*" -or "$($ITGLayout.attributes.name)" -ilike "*(liongard)*"){
+            if (Test-ITGlueIntegratorLayout -Name $ITGLayout.attributes.name) {
                 Write-warning "Skipping Integrator Layout $($ITGLayout.attributes.name)"
                 continue
             }
@@ -1295,62 +1077,15 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
             if ($ImportOption -eq 2) {
                 Confirm-Import -ImportObjectName "$($UnmatchedLayout.ITGObject.attributes.name)" -ImportObject $UnmatchedLayout -ImportSetting $ImportOption
             }
+            $TempLayoutFields = New-MigrationLayoutFields -LayoutType FlexibleAssets
 
-
-            $TempLayoutFields = @(
-                @{
-                    label        = 'ITG Date Created'
-                    field_type   = 'Date'
-                    show_in_list = 'true'
-                    position     = 498
-                },
-                @{
-                    label        = 'ITG Date Last Updated'
-                    field_type   = 'Date'
-                    show_in_list = 'true'
-                    position     = 499
-                },                
-                @{
-                    label        = 'Imported from ITGlue'
-                    field_type   = 'Date'
-                    show_in_list = 'false'
-                    position     = 500
-                },
-                @{
-                    label        = 'ITGlue URL'
-                    field_type   = 'Text'
-                    show_in_list = 'false'
-                    position     = 501
-                },
-                @{
-                    label        = 'ITGlue ID'
-                    field_type   = 'Text'
-                    show_in_list = 'false'
-                    position     = 502
-                }
-
-            )
-            if ($null -eq $UnmatchedLayout.ITGObject.attributes.icon) {
-                $NewIcon = 'circle'
-
-            } elseif ($($FontAwesomeUpgrade."$($UnmatchedLayout.ITGObject.attributes.icon)")) {
-                $NewIcon = $($FontAwesomeUpgrade."$($UnmatchedLayout.ITGObject.attributes.icon)")
-            } else {
-                $CurrentIcon = ($UnmatchedLayout.ITGObject.attributes.icon -replace "-o-", "-")
-                $LastTwo = $CurrentIcon.Substring($CurrentIcon.get_Length() - 2)
-                if ($LastTwo -eq "-o") {
-                    #strip last 2 digits
-                    $CurrentIcon = $CurrentIcon.Substring(0, $CurrentIcon.get_Length() - 2)
-                }
-                $NewIcon = $CurrentIcon
-            }
             $TargetLayoutName = "$($FlexibleLayoutPrefix)$($UnmatchedLayout.ITGObject.attributes.name)"
             # Defense-in-depth in case Hudu layout state changed after the pre-flight check.
             if ($(Get-HuduAssetLayouts | Where-Object { $_.name -ieq $TargetLayoutName })) {
                 Write-Host "Flexible asset layout '$TargetLayoutName' now collides with an existing Hudu asset layout. Exiting instead of creating a renamed layout." -ForegroundColor Red
                 exit 1
             }
-            $NewLayout = New-HuduAssetLayout -name $TargetLayoutName -icon "fas fa-$NewIcon" -color "$($LayoutIconBackGroundColor)" -icon_color "$($LayoutIconForegroundColor)" -include_passwords $true -include_photos $true -include_comments $true -include_files $true -fields $TempLayoutFields
+            $NewLayout = New-HuduAssetLayout -name $TargetLayoutName -icon "$(Find-FontAwesomeIcon -search "$($UnmatchedLayout.ITGObject.attributes.name)")" -color "$($LayoutIconBackGroundColor)" -icon_color "$($LayoutIconForegroundColor)" -include_passwords $true -include_photos $true -include_comments $true -include_files $true -fields $TempLayoutFields
 
             $MatchedNewLayout = Get-HuduAssetLayouts -layoutid $NewLayout.asset_layout.id
 
@@ -1362,7 +1097,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
 
         foreach ($UpdateLayout in $MatchedLayouts) {
             if ($skipIntegratorLayouts -and $true -eq $skipIntegratorLayouts){
-                if ("$($UpdateLayout.Name)" -ilike "*(auto)*" -or "$($UpdateLayout.Name)" -ilike "*(liongard)*"){
+                if (Test-ITGlueIntegratorLayout -Name $UpdateLayout.Name) {
                     Write-Host "Skipping Integrator Layout $($UpdateLayout.Name)" -ForegroundColor Yellow
                     continue
                 }
@@ -1417,6 +1152,8 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                 }
 
                 $supported = $true
+
+                $numberMapping = $null
 		
                 switch ($ITGField.Attributes.kind) {
                     "Checkbox" {
@@ -1429,8 +1166,12 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                     "Header" {
                         $LayoutField.add("field_type", "Heading")
                     }
-                    "Number" {
-                        $LayoutField.add("field_type", "Number")
+                    { $_ -in @('Number', 'Percent', 'Currency') } {
+                        $numberMapping = Get-HuduNumberFieldMapping -SourceField $ITGField -CurrentVersion $CurrentVersion -ITGAPIEndpoint $ITGAPIEndpoint
+                        if ($numberMapping.MappingSource -eq 'LabelHeuristic' -or $numberMapping.CurrencyCandidate) {
+                            Write-Host "Numeric mapping '$($ITGField.Attributes.name)' (ITGlue field $($ITGField.id)): $($numberMapping.MappingReason)" -ForegroundColor Yellow
+                        }
+                        foreach ($key in $numberMapping.LayoutAttributes.Keys) { $LayoutField[$key] = $numberMapping.LayoutAttributes[$key] }
                     }
                     "Select" {
                         $ListName = "$($UpdateLayout.HuduObject.Name)-$($ITGField.Attributes.name)"
@@ -1488,9 +1229,6 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                             }
                         }
                     }
-                    "Percent" {
-                        $LayoutField.add("field_type", "Number")
-                    }
                     "Password" {
                         $LayoutField.add("field_type", "Password")
                     }
@@ -1507,6 +1245,8 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                 $FieldDetails = [PSCustomObject]@{
                     LayoutName      = $UpdateLayout.Name
                     FieldName       = $ITGField.Attributes.name
+                    ITGFieldID      = $ITGField.id
+                    ITGFieldDefinition = $ITGField
                     FieldType       = $ITGField.Attributes.kind
                     FieldSubType    = $SubKind
                     HuduLayoutID    = $UpdateLayout.HuduID
@@ -1515,6 +1255,12 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                     HuduParsedName  = ($ITGField.Attributes.name -replace " ", "_").ToLower()
                     Supported       = $supported
                     HuduLayoutField = $LayoutField
+                    SourceNumberType = Get-HuduNumberProperty $numberMapping 'SourceNumberType'
+                    SourceDecimals   = Get-HuduNumberProperty $numberMapping 'SourceDecimals'
+                    CurrencyDecimalPlaces = Get-HuduNumberProperty $numberMapping 'CurrencyDecimalPlaces'
+                    NumberMappingSource = Get-HuduNumberProperty $numberMapping 'MappingSource'
+                    NumberMappingReason = Get-HuduNumberProperty $numberMapping 'MappingReason'
+                    CurrencyCandidate = Get-HuduNumberProperty $numberMapping 'CurrencyCandidate'
                 }
                 $null = $AllFields.add($FieldDetails)
 
@@ -1527,6 +1273,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
 
             $null = Set-HuduAssetLayout -id $UpdateLayout.HuduID  -name $UpdateLayout.HuduObject.Name -icon $UpdateLayout.HuduObject.icon -color $UpdateLayout.HuduObject.color -icon_color $UpdateLayout.HuduObject.icon_color -include_passwords $true -include_photos $true -include_comments $true -include_files $true -fields @($UpdateLayoutFields)
             $UpdatedLayout = Get-HuduAssetLayouts -layoutid $UpdateLayout.HuduID
+            Confirm-HuduNumberLayoutMapping -Fields @($AllFields | Where-Object IGLayoutID -eq $UpdateLayout.ITGID) -SavedLayout $UpdatedLayout -CurrentVersion $CurrentVersion
             Write-Host "Finished $($UpdateLayout.HuduObject.Name)"
             $UpdateLayout.HuduObject = $UpdatedLayout
             $UpdateLayout.ITGAssets = $FlexAssets
@@ -1553,7 +1300,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Assets.json")) {
     $null = Start-MigrationJob -Name "Assets"
 
     # Load raw passwords for embedded fields and future use
-    $ITGPasswordsRaw = Import-CSV -Path "$ITGLueExportPath\passwords.csv"
+    $ITGPasswordsRaw = Import-CSV -Path "$ITGlueExportPath\passwords.csv"
     
     if ($ImportFlexibleAssets -eq $true) {
         $RelationsToCreate = [System.Collections.ArrayList]@()
@@ -1570,16 +1317,23 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Assets.json")) {
             Write-Host "Layouts scoped... $OriginalLayoutsCount => $($MatchedLayouts.count)"
         }
 
+        if ($UseFastAssetCommit -and -not (Get-Command -Name Invoke-FastHuduAssetCommit -ErrorAction SilentlyContinue)) {
+            $UseFastAssetCommit = $false
+        }
+
+        $AssetCreateRequests = [System.Collections.ArrayList]@()
+        $assetCreateIndex = 0
+
         Foreach ($Layout in $MatchedLayouts) {
             if ([string]::IsNullOrWhiteSpace([string]$Layout.HuduID) -or @($Layout.ITGAssets).Count -eq 0) {
                 Write-Host "Skipping base asset creation for $($Layout.Name) because the layout was not created or has no assets in scope." -ForegroundColor Yellow
                 continue
             }
 
-            Write-Host "Creating base assets for $($layout.name)"
+            Write-Host "Preparing base assets for $($layout.name)"
             foreach ($ITGAsset in $Layout.ITGAssets) {
                 # Match Company
-                $HuduCompanyID = ($MatchedCompanies | Where-Object { $_.ITGID -eq $ITGAsset.attributes.'organization-id' }).HuduID
+                $HuduCompanyID = ($MatchedCompanies | Where-Object { $_.ITGID -eq $ITGAsset.attributes.'organization-id' } | Select-Object -First 1).HuduID
 
                 $AssetFields = @{ 
                     'Imported From ITGlue' = Get-Date -Format "o"
@@ -1589,249 +1343,326 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Assets.json")) {
                     'ITG Date Last Updated' = $(Get-CoercedDate $ITGAsset.attributes.'updated-at')                    
                 }
 			
-                $NewHuduAsset = (New-HuduAsset -name $ITGAsset.attributes.name -company_id $HuduCompanyID -asset_layout_id $Layout.HuduObject.id -fields $AssetFields).asset
+                $null = $AssetCreateRequests.Add([pscustomobject]@{
+                    Index         = $assetCreateIndex
+                    Name          = $ITGAsset.attributes.name
+                    CompanyId     = $HuduCompanyID
+                    AssetLayoutId = $Layout.HuduObject.id
+                    Fields        = @($AssetFields)
+                    ITGAsset      = $ITGAsset
+                })
+                $assetCreateIndex++
+            }
+        }
 
+        $AssetCreateResults = if ($AssetCreateRequests.Count -gt 0 -and $UseFastAssetCommit) {
+            $fastAssetCommitParams = @{
+                AssetRequests = @($AssetCreateRequests)
+                Operation     = 'Create'
+                ThrottleLimit = $MigrationParallelismLimit
+            }
+            if ($HuduFastCommitHeaders -and $HuduFastCommitHeaders.Count -gt 0) {
+                $fastAssetCommitParams.CustomHeaders = $HuduFastCommitHeaders
+            }
+            Invoke-FastHuduAssetCommit @fastAssetCommitParams
+        } else {
+            foreach ($assetCreateRequest in @($AssetCreateRequests)) {
+                $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+                try {
+                    $NewHuduAsset = (New-HuduAsset -name $assetCreateRequest.Name -company_id $assetCreateRequest.CompanyId -asset_layout_id $assetCreateRequest.AssetLayoutId -fields $assetCreateRequest.Fields).asset
+                    $stopwatch.Stop()
+                    [pscustomobject]@{
+                        Status         = if ($NewHuduAsset) { 'created' } else { 'failed' }
+                        Operation      = 'Create'
+                        Index          = $assetCreateRequest.Index
+                        AssetId        = $NewHuduAsset.id
+                        AssetName      = $assetCreateRequest.Name
+                        CompanyId      = $assetCreateRequest.CompanyId
+                        Asset          = $NewHuduAsset
+                        SourceRequest  = $assetCreateRequest
+                        Attempts       = 1
+                        SleptSeconds   = 0
+                        ElapsedSeconds = [math]::Round($stopwatch.Elapsed.TotalSeconds, 3)
+                        StatusCode     = $null
+                        Error          = $null
+                    }
+                } catch {
+                    $stopwatch.Stop()
+                    [pscustomobject]@{
+                        Status         = 'failed'
+                        Operation      = 'Create'
+                        Index          = $assetCreateRequest.Index
+                        AssetId        = $null
+                        AssetName      = $assetCreateRequest.Name
+                        CompanyId      = $assetCreateRequest.CompanyId
+                        Asset          = $null
+                        SourceRequest  = $assetCreateRequest
+                        Attempts       = 1
+                        SleptSeconds   = 0
+                        ElapsedSeconds = [math]::Round($stopwatch.Elapsed.TotalSeconds, 3)
+                        StatusCode     = $null
+                        Error          = $_.Exception.Message
+                    }
+                }
+            }
+        }
+
+        $AssetCreateRequestsByIndex = @{}
+        foreach ($assetCreateRequest in @($AssetCreateRequests)) {
+            $AssetCreateRequestsByIndex[[int]$assetCreateRequest.Index] = $assetCreateRequest
+        }
+
+        foreach ($assetCreateResult in @($AssetCreateResults | Sort-Object Index)) {
+            $assetCreateRequest = $AssetCreateRequestsByIndex[[int]$assetCreateResult.Index]
+            if ($assetCreateResult.Status -eq 'created' -and $assetCreateResult.Asset) {
+                $NewHuduAsset = $assetCreateResult.Asset
                 $AssetDetails = [PSCustomObject]@{
-                    "Name"       = $ITGAsset.attributes.name
-                    "ITGID"      = $ITGAsset.id
+                    "Name"       = $assetCreateRequest.ITGAsset.attributes.name
+                    "ITGID"      = $assetCreateRequest.ITGAsset.id
                     "HuduID"     = $NewHuduAsset.Id
                     "Matched"    = $false
                     "HuduObject" = $NewHuduAsset
-                    "ITGObject"  = $ITGAsset
+                    "ITGObject"  = $assetCreateRequest.ITGAsset
                     "Imported"   = "First Pass"
                 }
                 $null = $MatchedAssets.add($AssetDetails)
+            } else {
+                Write-Host "Failed to create base asset $($assetCreateResult.AssetName): $($assetCreateResult.Error)" -ForegroundColor Red
             }
         }
-	
-	
+
+        $assetCreateSucceeded = @($AssetCreateResults | Where-Object { $_.Status -eq 'created' -and $_.Asset }).Count
+        $assetCreateFailed = @($AssetCreateResults | Where-Object { $_.Status -ne 'created' -or -not $_.Asset }).Count
+        Write-Host "Flexible asset base create commits complete: $assetCreateSucceeded/$($AssetCreateRequests.Count) created, $assetCreateFailed failed." -ForegroundColor Cyan
+        if ($assetCreateFailed -gt 0) {
+            Write-Host "Flexible asset base creation had $assetCreateFailed failed commit(s). Review AssetCreateCommitResults.json before trusting this section as complete." -ForegroundColor Red
+        }
+
+        $AssetCreateResults | ConvertTo-Json -depth 75 | Out-File "$MigrationLogs\AssetCreateCommitResults.json"
         #We now need to loop through all Assets again updating the assets to their final version
         
-        # foreach ($UpdateAsset in $MatchedAssets | where-object {$_.ITGObject.attributes.archived -ne $true}) {
-        foreach ($UpdateAsset in $MatchedAssets) {
-            Write-Host "Populating $($UpdateAsset.Name)"
-		
-            $AssetFields = @{ 
-                'Imported From ITGlue' = Get-Date -Format "o"
+        $AssetUpdateRequests = [System.Collections.ArrayList]@()
+        $AssetPreparationSourcesByIndex = @{}
+        $assetUpdateIndex = 0
+
+        $AssetPreparationInputs = foreach ($UpdateAsset in $MatchedAssets) {
+            $AssetPreparationSourcesByIndex[$assetUpdateIndex] = $UpdateAsset
+            [pscustomobject]@{
+                PreparationIndex = $assetUpdateIndex
+                Name             = $UpdateAsset.Name
+                HuduID           = $UpdateAsset.HuduID
+                ITGID            = $UpdateAsset.ITGID
+                HuduObject       = $UpdateAsset.HuduObject
+                ITGObject        = $UpdateAsset.ITGObject
+                Imported         = $UpdateAsset.Imported
+            }
+            $assetUpdateIndex++
+        }
+
+        $AssetPreparationResults = if ($AssetPreparationInputs.Count -gt 0) {
+            Invoke-FastFlexibleAssetFieldPreparation `
+                -Assets @($AssetPreparationInputs) `
+                -AllFields @($AllFields) `
+                -MatchedContacts @($MatchedContacts) `
+                -MatchedConfigurations @($MatchedConfigurations) `
+                -MatchedWebsites @($MatchedWebsites) `
+                -MatchedLocations @($MatchedLocations) `
+                -MatchedAssets @($MatchedAssets) `
+                -ITGPasswordsRaw @($ITGPasswordsRaw) `
+                -ITGKey $ITGKey `
+                -ITGAPIEndpoint $ITGAPIEndpoint `
+                -CurrentVersion $CurrentVersion `
+                -ImportDomains ([bool]$ImportDomains) `
+                -ThrottleLimit $MigrationParallelismLimit
+        } else {
+            @()
+        }
+
+        $HuduRelationsToCreate = [System.Collections.ArrayList]@()
+        foreach ($assetPreparationResult in @($AssetPreparationResults | Sort-Object Index)) {
+            foreach ($message in @($assetPreparationResult.Messages)) {
+                $messageColor = if ($message -match '^(Warning|Skipping|Tags to .*not supported|Error)') { 'Yellow' } else { 'White' }
+                Write-Host $message -ForegroundColor $messageColor
             }
 
-            $traits = $UpdateAsset.ITGObject.attributes.traits
-            $traits.PSObject.Properties | ForEach-Object {
-                # Find the corresponding field we are working on
-                $ITGParsed = $_.name
-                $ITGValues = $_.value
-                $field = $AllFields | Where-Object { $_.IGLayoutID -eq $UpdateAsset.ITGObject.attributes.'flexible-asset-type-id' -and $_.ITGParsedName -eq $ITGParsed }
-                if ($field) {
-                    $supported = $true
-                    if ($field.FieldType -eq "Date") {
-                        $raw = ($ITGValues.values ?? $ITGValues) -as [string]
-                        $ReturnData = Get-CoercedDate -InputDate $raw -Cutoff '1000-01-01' -OutputFormat 'MM/DD/YYYY'
-                        if (-not $ReturnData) {
-                            if ($field.HuduLayoutField.required) {
-                                $ReturnData = (Get-Date).ToString('MM/dd/yyyy', [CultureInfo]::InvariantCulture)
-                            } else {
-                                continue
-                            }
-                        }
-                        $null = $AssetFields.add("$($field.HuduParsedName)", ("$ReturnData"))
-                    } elseif ($field.FieldType -eq "Tag") {
-                        switch ($field.FieldSubType) {
-                            "Checklists" {
-                                $RelationsToCreate += foreach ($IDMatch in $ITGValues.values) { @{hudu_from_id = $UpdateAsset.HuduID; relation_type = 'Procedure'; itg_to_id = $IDMatch.id}} ;Write-Host "Tags to Procedure from $($field.FieldName) in $($UpdateAsset.Name) has been recorded for later.";
-                                $supported = $true
-                            } "ChecklistTemplates" { 
-                                $RelationsToCreate += foreach ($IDMatch in $ITGValues.values) { @{hudu_from_id = $UpdateAsset.HuduID; relation_type = 'Procedure'; itg_to_id = $IDMatch.id}} ;Write-Host "Tags to Procedure Template from $($field.FieldName) in $($UpdateAsset.Name) has been recorded for later.";
-                                $supported = $true
-                            } "Contacts" {
-                                $ContactsLinked = foreach ($IDMatch in $ITGValues.values) {
-                                    $MatchedContacts | Where-Object { $_.ITGID -eq $IDMatch.id }
-                                }
-                                $null = Add-HuduAssetTagFieldValue -AssetFields $AssetFields -Field $field -LinkedItems $ContactsLinked -AssetName $UpdateAsset.Name
-                            } "Configurations" {
-                                $ConfigsLinked = foreach ($IDMatch in $ITGValues.values) {
-                                    $MatchedConfigurations | Where-Object { $_.ITGID -eq $IDMatch.id }
-                                }
-                                $null = Add-HuduAssetTagFieldValue -AssetFields $AssetFields -Field $field -LinkedItems $ConfigsLinked -AssetName $UpdateAsset.Name
-											
-                            } "Documents" { $RelationsToCreate += foreach ($IDMatch in $ITGValues.values) { @{hudu_from_id = $UpdateAsset.HuduID; relation_type = 'Article'; itg_to_id = $IDMatch.id}} ;Write-Host "Tags to Articles $($field.FieldName) in $($UpdateAsset.Name) has been recorded for later."; $supported = $true
-                            } "Domains" {
-                                if ($true -ne $ImportDomains) {
-                                    Write-Host "Skipping website/domain tags for $($field.FieldName) in $($UpdateAsset.Name) because website migration is disabled." -ForegroundColor Yellow
-                                    $supported = $false
-                                } else {
-                                    $DomainsLinked = foreach ($IDMatch in $ITGValues.values) {
-                                        $MatchedWebsites | Where-Object { $_.ITGID -eq $IDMatch.id -and -not [string]::IsNullOrWhiteSpace([string]$_.HuduID) }
-                                    }
-                                    $DomainsLinked | ForEach-Object {
-                                        if ($WebsiteRelation = New-HuduRelation -FromableType 'Asset' -ToableType 'Website' -FromableID $UpdateAsset.HuduID -ToableID $_.HuduID) {
-                                            Write-Host "Successully Created relation to $($WebsiteRelation.relation.name)"
-                                        } else {
-                                            Write-Host "Tags to Websites are not supported $($field.FieldName) in $($UpdateAsset.Name) will need to be manually migrated, Sorry!"; $supported = $false
-                                    }}
-                                }
-                            } "Passwords" { 
-                                $RelationsToCreate += foreach ($IDMatch in $ITGValues.values) { @{hudu_from_id = $UpdateAsset.HuduID; relation_type = 'AssetPassword'; itg_to_id = $IDMatch.id}}; Write-Host "Tags to Password $($field.FieldName) in $($UpdateAsset.Name) has been recorded for later."; $supported = $true 
-                            } "Locations" {
-                                $LocationsLinked = foreach ($IDMatch in $ITGValues.values) {
-                                    $MatchedLocations | Where-Object { $_.ITGID -eq $IDMatch.id }
-                                }
-                                $null = Add-HuduAssetTagFieldValue -AssetFields $AssetFields -Field $field -LinkedItems $LocationsLinked -AssetName $UpdateAsset.Name
-                            } "Organizations" { 
-                                $RelationsToCreate += foreach ($IDMatch in $ITGValues.values) {@{hudu_from_id = $UpdateAsset.HuduID; relation_type = 'Company'; itg_to_id = $IDMatch.id}}; Write-Host "Tags to Companies $($field.FieldName) in $($UpdateAsset.Name) has been recorded later."; $supported = $true
-                            } "FlexibleAssetType" {	
-                                $AssetsLinked = foreach ($IDMatch in $ITGValues.values) {
-                                    $MatchedAssets | Where-Object { $_.ITGID -eq $IDMatch.id }
-                                }
-                                $null = Add-HuduAssetTagFieldValue -AssetFields $AssetFields -Field $field -LinkedItems $AssetsLinked -AssetName $UpdateAsset.Name
-                            } "SslCertificates" { 
-                                Write-Host "Tags to SSL Certificates are not supported $($field.FieldName) in $($UpdateAsset.Name) will need to be manually migrated, Sorry!"; $supported = $false;
-                            } "Tickets" {
-                                Write-Host "Tags to Tickets are not supported $($field.FieldName) in $($UpdateAsset.Name) will need to be manually migrated, Sorry!"; $supported = $false;
-                            } "AccountsUsers" {
-                                Write-Host "Tags to Account Users are not supported $($field.FieldName) in $($UpdateAsset.Name) will need to be manually migrated, Sorry!"; $supported = $false 
-                            }
-                        }
-                        # the only untaggable entities that are left now are entities that we are not creating or cannot create, so there isnt really a manual action to be taken
-                        # if ($Supported -eq $False) {
-                        #     $ManualLog = [PSCustomObject]@{
-                        #         Document_Name = $UpdateAsset.Name
-                        #         Type          = ($UpdateAsset.HuduObject.asset_type ?? "Asset") + " Field - Tag"
-                        #         Company_Name  = $UpdateAsset.HuduObject.company_name
-                        #         HuduID        = $UpdateAsset.HuduID
-                        #         Field_Name    = $($field.FieldName)
-                        #         Notes         = "Unsupported Tag Type Manual Tag Required"
-                        #         Action        = "Manually tag to Asset"
-                        #         Data          = $ITGValues.values.name -join ","
-                        #         Hudu_URL      = $UpdateAsset.HuduObject.url
-                        #         ITG_URL       = $UpdateAsset.ITGObject.attributes."resource-url"
-                        #     }; $null = $ManualActions.add($ManualLog);
-                        # }
-                    } elseif ($field.FieldType -eq "Password") {
-                        $PasswordIds = @(
-                            $ITGValues
-                            $ITGValues.values
-                        ) | ForEach-Object {
-                            if ($null -ne $_) {
-                                $candidate = if ($_.PSObject.Properties['id']) {
-                                    $_.id
-                                } elseif ($_.PSObject.Properties['resource-id']) {
-                                    $_.'resource-id'
-                                } elseif ($_.PSObject.Properties['resource_id']) {
-                                    $_.'resource_id'
-                                } elseif ($_ -is [string] -or $_.GetType().IsValueType) {
-                                    $_
-                                } else {
-                                    $null
-                                }
-
-                                if (-not [string]::IsNullOrWhiteSpace([string]$candidate)) {
-                                    [string]$candidate
-                                }
-                            }
-                        } | Select-Object -Unique
-
-                        $PasswordFieldWasSet = $false
-                        foreach ($PasswordId in $PasswordIds) {
-                            $ITGPassword = $null
-                            $ITGPasswordValue = $null
-                            $MigratedPasswordStatus = "Skipped"
-
-                            try {
-                                $ITGPassword = (Get-ITGluePasswords -id $PasswordId -include related_items).data
-                                $ITGPasswordValue = ($ITGPasswordsRaw | Where-Object { $_.id -eq $ITGPassword.id } | Select-Object -First 1).password
-
-                                if ($ITGPasswordValue) {
-                                    $NewPasswordObject = [pscustomobject]@{
-                                        Name        = "$($UpdateAsset.name) $($Field.fieldname) $($ITGPassword.Username) Password"
-                                        Username    = $ITGPassword.Username
-                                        URL         = $ITGPassword.url
-                                        ITGID       = $ITGPassword.id
-                                        Description = $ITGpassword.notes
-                                        CompanyId   = $UpdateAsset.HuduObject.company_id
-                                        Password    = $ITGPasswordValue
-                                    }
-
-                                    if (-not $PasswordFieldWasSet) {
-                                        $null = $AssetFields.add("$($field.HuduParsedName)", $ITGPasswordValue)
-                                        $PasswordFieldWasSet = $true
-                                        $MigratedPasswordStatus = "Into Asset"
-                                    } else {
-                                        $ManualLog = [PSCustomObject]@{
-                                            Document_Name = $UpdateAsset.Name
-                                            Type          = "Asset Field - Password"
-                                            Company_Name  = $UpdateAsset.HuduObject.company_name
-                                            HuduID        = $UpdateAsset.HuduID
-                                            Field_Name    = "$($field.HuduParsedName)"
-                                            Notes         = "Multiple embedded IT Glue passwords were found for one Hudu password field. The first value was added to the asset field."
-                                            Action        = "Manually review whether this additional password should be migrated elsewhere"
-                                            Data          = ($ITGPassword.attributes.'resource-url' -replace '[^\x09\x0A\x0D\x20-\xD7FF\xE000-\xFFFD\x10000\x10FFFF]')
-                                            Hudu_URL      = $UpdateAsset.HuduObject.url
-                                            ITG_URL       = $UpdateAsset.ITGObject.attributes.'resource-url'
-                                        }; $null = $ManualActions.add($ManualLog)
-                                        $MigratedPasswordStatus = "Manual Review - Additional Embedded Password"
-                                    }
-                                }
-                            } catch {
-                                Write-Host "Error occured adding field, possible duplicate name" -ForegroundColor Red
-                                $ManualLog = [PSCustomObject]@{
-                                    Document_Name = $UpdateAsset.Name
-                                    Type          = "Asset Field - Password"
-                                    Company_Name  = $UpdateAsset.HuduObject.company_name
-                                    HuduID        = $UpdateAsset.HuduID
-                                    Field_Name    = "$($field.HuduParsedName)"
-                                    Notes         = "Failed to add password to Asset with error $_"
-                                    Action        = "Manually add the password to the asset"
-                                    Data          = ($ITGPassword.attributes.'resource-url' -replace '[^\x09\x0A\x0D\x20-\xD7FF\xE000-\xFFFD\x10000\x10FFFF]')
-                                    Hudu_URL      = $UpdateAsset.HuduObject.url
-                                    ITG_URL       = $UpdateAsset.ITGObject.attributes.'resource-url'
-                                }; $null = $ManualActions.add($ManualLog); $MigratedPasswordStatus = "Failed to add";
-                            }
-
-                            if ($ITGPassword) {
-                                $MigratedPassword = [PSCustomObject]@{
-                                    "Name"      = $ITGPassword.attributes.name
-                                    "ITGID"     = $ITGPassword.id
-                                    "HuduID"    = $UpdateAsset.HuduID
-                                    "Matched"   = $true
-                                    "ITGObject" = $ITGPassword
-                                    "Imported"  = $MigratedPasswordStatus
-                                }
-                                $null = $MatchedAssetPasswords.add($MigratedPassword)
-                            }
-                        }
-                    } elseif ($field.FieldType -eq "Number") {
-                        # This version won't cast doubles for 'number' fields. It expects only integers.
-                        $coerced = Get-CastIfNumeric ($_.value -replace '[^\x09\x0A\x0D\x20-\xD7FF\xE000-\xFFFD\x10000\x10FFFF]')
-                        $null = $AssetFields.add("$($field.HuduParsedName)", [string]"$coerced")
-                    } elseif ($field.FieldType -ieq "Upload") {
-                        $UploadFieldsArePresent = $true
-                        continue
-                    } else {
-                        $null = $AssetFields.add("$($field.HuduParsedName)", [string]"$($_.value)")
-                    }
+            if ($assetPreparationResult.Status -eq 'prepared' -and $assetPreparationResult.AssetUpdateRequest) {
+                $assetUpdateRequest = $assetPreparationResult.AssetUpdateRequest
+                $assetUpdateRequest.SourceAsset = $AssetPreparationSourcesByIndex[[int]$assetPreparationResult.Index]
+                $null = $AssetUpdateRequests.Add($assetUpdateRequest)
+            } else {
+                $UpdateAsset = $AssetPreparationSourcesByIndex[[int]$assetPreparationResult.Index]
+                if ($UpdateAsset) {
+                    $UpdateAsset.Imported = 'Preparation-Failed'
+                    Write-Host "Failed to prepare $($UpdateAsset.Name): $($assetPreparationResult.Error)" -ForegroundColor Red
                 } else {
-                    Write-Host "Warning $ITGParsed : $ITGValues Could not be added" -ForegroundColor Red
+                    Write-Host "Failed to prepare flexible asset at index $($assetPreparationResult.Index): $($assetPreparationResult.Error)" -ForegroundColor Red
                 }
             }
-            $CleanedAssetFields = @()
 
-            foreach ($entry in $AssetFields.GetEnumerator()) {
-                $fieldName = ($entry.Key -replace '_', ' ').Trim()
-                $value = $entry.Value
-
-                if ([string]::IsNullOrWhiteSpace($fieldName)) { continue }
-                if ($null -eq $value) { continue }
-                if ($value -is [string] -and [string]::IsNullOrWhiteSpace($value)) { continue }
-                if ($value -is [array] -and $value.Count -eq 0) { continue }
-                if ($value -is [string] -and $value.Trim() -in @('[]', '[,,]', '[,]', 'null')) { continue }
-
-                $CleanedAssetFields += @{ $fieldName = $value }
+            foreach ($relationToCreate in @($assetPreparationResult.RelationsToCreate)) {
+                $null = $RelationsToCreate.Add($relationToCreate)
             }
-            $UpdatedHuduAsset = (Set-HuduAsset -asset_id $UpdateAsset.HuduID -name $UpdateAsset.name -company_id $($UpdateAsset.HuduObject.company_id) -asset_layout_id $UpdateAsset.HuduObject.asset_layout_id -fields $CleanedAssetFields).asset
-
-            $UpdateAsset.HuduObject = $UpdatedHuduAsset
-            $UpdateAsset.Imported = "Created-By-Script"
+            foreach ($huduRelationToCreate in @($assetPreparationResult.HuduRelationsToCreate)) {
+                $null = $HuduRelationsToCreate.Add($huduRelationToCreate)
+            }
+            foreach ($manualAction in @($assetPreparationResult.ManualActions)) {
+                $null = $ManualActions.Add($manualAction)
+            }
+            foreach ($matchedAssetPassword in @($assetPreparationResult.MatchedAssetPasswords)) {
+                $null = $MatchedAssetPasswords.Add($matchedAssetPassword)
+            }
+            if ($assetPreparationResult.UploadFieldsArePresent) {
+                $UploadFieldsArePresent = $true
+            }
         }
+
+        $assetPreparationSucceeded = @($AssetPreparationResults | Where-Object { $_.Status -eq 'prepared' -and $_.AssetUpdateRequest }).Count
+        $assetPreparationFailed = @($AssetPreparationResults | Where-Object { $_.Status -ne 'prepared' -or -not $_.AssetUpdateRequest }).Count
+        Write-Host "Flexible asset field preparation complete: $assetPreparationSucceeded/$($AssetPreparationInputs.Count) prepared, $assetPreparationFailed failed." -ForegroundColor Cyan
+        if ($assetPreparationFailed -gt 0) {
+            Write-Host "Flexible asset field preparation had $assetPreparationFailed failed item(s). Review AssetPreparationResults.json before trusting this section as complete." -ForegroundColor Red
+        }
+
+        $AssetPreparationResults | ConvertTo-Json -depth 75 | Out-File "$MigrationLogs\AssetPreparationResults.json"
+
+        if ($UseFastRelationCommit -and -not (Get-Command -Name Invoke-FastHuduRelationCommit -ErrorAction SilentlyContinue)) {
+            $UseFastRelationCommit = $false
+        }
+
+        $HuduRelationCommitResults = if ($HuduRelationsToCreate.Count -gt 0 -and $UseFastRelationCommit) {
+            $fastRelationCommitParams = @{
+                Relations     = @($HuduRelationsToCreate)
+                ThrottleLimit = $MigrationParallelismLimit
+            }
+            if ($HuduFastCommitHeaders -and $HuduFastCommitHeaders.Count -gt 0) {
+                $fastRelationCommitParams.CustomHeaders = $HuduFastCommitHeaders
+            }
+            Invoke-FastHuduRelationCommit @fastRelationCommitParams
+        } elseif ($HuduRelationsToCreate.Count -gt 0) {
+            foreach ($huduRelationToCreate in @($HuduRelationsToCreate)) {
+                $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+                try {
+                    $WebsiteRelation = New-HuduRelation `
+                        -FromableType $huduRelationToCreate.FromableType `
+                        -ToableType $huduRelationToCreate.ToableType `
+                        -FromableID $huduRelationToCreate.FromableID `
+                        -ToableID $huduRelationToCreate.ToableID
+                    $stopwatch.Stop()
+                    [pscustomobject]@{
+                        Status         = if ($WebsiteRelation) { 'created' } else { 'failed' }
+                        Relation       = ($WebsiteRelation.relation ?? $WebsiteRelation)
+                        SourceRelation = $huduRelationToCreate
+                        Attempts       = 1
+                        SleptSeconds   = 0
+                        ElapsedSeconds = [math]::Round($stopwatch.Elapsed.TotalSeconds, 3)
+                        StatusCode     = $null
+                        Error          = $null
+                    }
+                } catch {
+                    $stopwatch.Stop()
+                    [pscustomobject]@{
+                        Status         = 'failed'
+                        Relation       = $null
+                        SourceRelation = $huduRelationToCreate
+                        Attempts       = 1
+                        SleptSeconds   = 0
+                        ElapsedSeconds = [math]::Round($stopwatch.Elapsed.TotalSeconds, 3)
+                        StatusCode     = $null
+                        Error          = $_.Exception.Message
+                    }
+                }
+            }
+        } else {
+            @()
+        }
+
+        if ($HuduRelationsToCreate.Count -gt 0) {
+            $huduRelationCreated = @($HuduRelationCommitResults | Where-Object { $_.Status -eq 'created' -and $_.Relation }).Count
+            $huduRelationFailed = @($HuduRelationCommitResults | Where-Object { $_.Status -ne 'created' -or -not $_.Relation }).Count
+            Write-Host "Flexible asset website relation commits complete: $huduRelationCreated/$($HuduRelationsToCreate.Count) created, $huduRelationFailed failed." -ForegroundColor Cyan
+            if ($huduRelationFailed -gt 0) {
+                Write-Host "Flexible asset website relation creation had $huduRelationFailed failed commit(s). Review AssetWebsiteRelationCommitResults.json before trusting this section as complete." -ForegroundColor Red
+            }
+        }
+        $HuduRelationCommitResults | ConvertTo-Json -depth 75 | Out-File "$MigrationLogs\AssetWebsiteRelationCommitResults.json"
+
+        $AssetUpdateResults = if ($AssetUpdateRequests.Count -gt 0 -and $UseFastAssetCommit) {
+            $fastAssetCommitParams = @{
+                AssetRequests = @($AssetUpdateRequests)
+                Operation     = 'Update'
+                ThrottleLimit = $MigrationParallelismLimit
+            }
+            if ($HuduFastCommitHeaders -and $HuduFastCommitHeaders.Count -gt 0) {
+                $fastAssetCommitParams.CustomHeaders = $HuduFastCommitHeaders
+            }
+            Invoke-FastHuduAssetCommit @fastAssetCommitParams
+        } else {
+            foreach ($assetUpdateRequest in @($AssetUpdateRequests)) {
+                $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+                try {
+                    $UpdatedHuduAsset = (Set-HuduAsset -asset_id $assetUpdateRequest.AssetId -name $assetUpdateRequest.Name -company_id $assetUpdateRequest.CompanyId -asset_layout_id $assetUpdateRequest.AssetLayoutId -fields $assetUpdateRequest.Fields -ErrorAction Stop).asset
+                    $stopwatch.Stop()
+                    [pscustomobject]@{
+                        Status         = if ($UpdatedHuduAsset) { 'updated' } else { 'failed' }
+                        Operation      = 'Update'
+                        Index          = $assetUpdateRequest.Index
+                        AssetId        = $assetUpdateRequest.AssetId
+                        AssetName      = $assetUpdateRequest.Name
+                        CompanyId      = $assetUpdateRequest.CompanyId
+                        Asset          = $UpdatedHuduAsset
+                        SourceRequest  = $assetUpdateRequest
+                        Attempts       = 1
+                        SleptSeconds   = 0
+                        ElapsedSeconds = [math]::Round($stopwatch.Elapsed.TotalSeconds, 3)
+                        StatusCode     = $null
+                        Error          = $null
+                    }
+                } catch {
+                    $stopwatch.Stop()
+                    [pscustomobject]@{
+                        Status         = 'failed'
+                        Operation      = 'Update'
+                        Index          = $assetUpdateRequest.Index
+                        AssetId        = $assetUpdateRequest.AssetId
+                        AssetName      = $assetUpdateRequest.Name
+                        CompanyId      = $assetUpdateRequest.CompanyId
+                        Asset          = $null
+                        SourceRequest  = $assetUpdateRequest
+                        Attempts       = 1
+                        SleptSeconds   = 0
+                        ElapsedSeconds = [math]::Round($stopwatch.Elapsed.TotalSeconds, 3)
+                        StatusCode     = $null
+                        Error          = $_.Exception.Message
+                    }
+                }
+            }
+        }
+
+        $AssetUpdateRequestsByIndex = @{}
+        foreach ($assetUpdateRequest in @($AssetUpdateRequests)) {
+            $AssetUpdateRequestsByIndex[[int]$assetUpdateRequest.Index] = $assetUpdateRequest
+        }
+
+        foreach ($assetUpdateResult in @($AssetUpdateResults | Sort-Object Index)) {
+            $assetUpdateRequest = $AssetUpdateRequestsByIndex[[int]$assetUpdateResult.Index]
+            $UpdateAsset = $assetUpdateRequest.SourceAsset
+            if ($assetUpdateResult.Status -eq 'updated' -and $assetUpdateResult.Asset) {
+                $UpdateAsset.HuduObject = $assetUpdateResult.Asset
+                $UpdateAsset.Imported = "Created-By-Script"
+            } else {
+                $UpdateAsset.Imported = "Update-Failed"
+                Write-Host "Failed to populate $($UpdateAsset.Name): $($assetUpdateResult.Error)" -ForegroundColor Red
+            }
+        }
+
+        $assetUpdateSucceeded = @($AssetUpdateResults | Where-Object { $_.Status -eq 'updated' -and $_.Asset }).Count
+        $assetUpdateFailed = @($AssetUpdateResults | Where-Object { $_.Status -ne 'updated' -or -not $_.Asset }).Count
+        Write-Host "Flexible asset content update commits complete: $assetUpdateSucceeded/$($AssetUpdateRequests.Count) updated, $assetUpdateFailed failed." -ForegroundColor Cyan
+        if ($assetUpdateFailed -gt 0) {
+            Write-Host "Flexible asset content population had $assetUpdateFailed failed commit(s). Saved update payloads will be retried during wrap-up; remaining failures will be added to manual actions." -ForegroundColor Yellow
+        }
+
+        $AssetUpdateResults | ConvertTo-Json -depth 75 | Out-File "$MigrationLogs\AssetContentCommitResults.json"
         if ($true -eq $UploadFieldsArePresent){
             Write-Host "One or more Upload fields were present on the assets, they will be processed during wrap-up" -ForegroundColor Yellow
         }
@@ -1844,6 +1675,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Assets.json")) {
         Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Assets Migrated Continue?" -DefaultResponse "continue to Documents/Articles, please."
     }
 }
+Start-PreloadedRelationDataJob -RelationType Assets -ItgObjects @($MatchedAssets) -ITGKey $ITGKey -ITGAPIEndpoint $ITGAPIEndpoint -MigrationLogs $MigrationLogs -ScriptRoot (Join-Path $PSScriptRoot 'Public') -Force:($ResumeFound -ne $true) | Out-Null
 
 
 ############################### Documents / Articles ###############################
@@ -1867,71 +1699,131 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\ArticleBase.json")) {
    	}
 
 
-    $ITGDocuments = Import-CSV -Path (Join-Path -path $ITGLueExportPath -ChildPath "documents.csv")
-    [string]$ITGDocumentsPath = Join-Path -path $ITGLueExportPath -ChildPath "Documents"
+    $ITGDocuments = Import-CSV -Path (Join-Path -path $ITGlueExportPath -ChildPath "documents.csv")
+    [string]$ITGDocumentsPath = Join-Path -path $ITGlueExportPath -ChildPath "Documents"
 
     $files = Get-ChildItem -Path $ITGDocumentsPath -recurse
-    $MatchedArticles = foreach ($doc in $ITGDocuments) {
-        $article = Start-ArticleStubs `
-            -Document $doc -Files $files `
-            -ITGDocumentsPath $ITGDocumentsPath -MatchedCompanies $MatchedCompanies `
-            -GlobalKBFolder $GlobalKBFolder `
-            -IncludeIgnoredFirstArticleDirectory:$($IncludeIgnoredFirstArticleDirectory ?? $false) `
-            -PlaceInternalDocsInInternalCompany:$($PlaceInternalDocsInInternalCompany ?? $false)
+    $articleStubProgressId = 31
+    $articleStubTotal = @($ITGDocuments).Count
+    $articleStubIndex = 0
+    $MatchedArticles = try {
+        foreach ($doc in $ITGDocuments) {
+            $articleStubIndex++
+            if ($articleStubTotal -gt 0) {
+                $articleStubPercent = [math]::Min(99, [math]::Floor(($articleStubIndex / $articleStubTotal) * 100))
+                Write-Progress -Id $articleStubProgressId -Activity "Creating article stubs" -Status "Document $articleStubIndex of $articleStubTotal`: $($doc.name)" -PercentComplete $articleStubPercent
+            }
 
-        if ($article) { $article }
+            $article = Start-ArticleStubs `
+                -Document $doc -Files $files `
+                -ITGDocumentsPath $ITGDocumentsPath -MatchedCompanies $MatchedCompanies `
+                -GlobalKBFolder $GlobalKBFolder `
+                -IncludeIgnoredFirstArticleDirectory:$($IncludeIgnoredFirstArticleDirectory ?? $false) `
+                -PlaceInternalDocsInInternalCompany:$($PlaceInternalDocsInInternalCompany ?? $false)
+
+            if ($article) { $article }
+        }
+    } finally {
+        Write-Progress -Id $articleStubProgressId -Activity "Creating article stubs" -Completed
     }
 
     
     $MatchedArticles | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\ArticleBase.json"
+    Start-PreloadedRelationDataJob -RelationType Articles -ItgObjects @($MatchedArticles) -ITGKey $ITGKey -ITGAPIEndpoint $ITGAPIEndpoint -MigrationLogs $MigrationLogs -ScriptRoot (Join-Path $PSScriptRoot 'Public') -Force:($ResumeFound -ne $true) | Out-Null
     $ManualActions | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\ManualActions.json"
     Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Stub Articles Created Continue?"  -DefaultResponse "continue to Document/Article Bodies, please."
     }
 
 }
+Start-PreloadedRelationDataJob -RelationType Articles -ItgObjects @($MatchedArticles) -ITGKey $ITGKey -ITGAPIEndpoint $ITGAPIEndpoint -MigrationLogs $MigrationLogs -ScriptRoot (Join-Path $PSScriptRoot 'Public') -Force:($ResumeFound -ne $true) | Out-Null
 
 ############################### Documents / Articles Bodies ###############################
 
 #Check for Articles Resume
-if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Articles.json")) {
+$articleContentResumeFound = $ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Articles.json")
+if ($articleContentResumeFound) {
     Write-Host "Loading Article Content Migration"
     $MatchedArticles = Get-Content "$MigrationLogs\Articles.json" -raw | Out-String | ConvertFrom-Json -depth 100
-} else {
-	
-    if ($ImportArticles -eq $true) {
+}
+
+# A snapshot can contain stubs whose body preparation failed or never ran.
+# Keep valid local HTML and retry only missing/empty caches when resuming.
+$articleBodyCandidates = @($MatchedArticles | Where-Object { $_ })
+if ($articleContentResumeFound) {
+    $articleBodyCandidates = @($articleBodyCandidates | Where-Object {
+        $cachedArticleFile = if (-not [string]::IsNullOrWhiteSpace([string]$_.LocalContentPath)) {
+            Get-Item -LiteralPath $_.LocalContentPath -ErrorAction SilentlyContinue
+        }
+        -not ($cachedArticleFile -is [System.IO.FileInfo] -and $cachedArticleFile.Length -gt 0)
+    })
+}
+
+    if ($ImportArticles -eq $true -and $articleBodyCandidates.Count -gt 0) {
         $null = Start-MigrationJob -Name "ArticleContents"
+        Write-Host "Preparing local HTML for $($articleBodyCandidates.Count) article(s)." -ForegroundColor Cyan
 
-        $Attachfiles = Get-ChildItem (Join-Path -Path $ITGLueExportPath -ChildPath "attachments\documents") -recurse
+        $articleAttachmentRoot = Join-Path $ITGlueExportPath 'attachments/documents'
+        $Attachfiles = @(if (Test-Path -LiteralPath $articleAttachmentRoot) { Get-ChildItem -LiteralPath $articleAttachmentRoot -Recurse })
         $ImageMap = $ImageMap ?? @{}
+        $documentImageRecoveryContext = New-ITGlueDocumentImageRecoveryContext -ApiBase $ITGAPIEndpoint -ApiKey $ITGKey -MigrationLogsPath $MigrationLogs
         # Now do the actual work of populating the content of articles
-        $ArticleErrors = foreach ($Article in $MatchedArticles) {
+        $articleBodyProgressId = 32
+        $articleBodyImageProgressId = 33
+        $articleBodyTotal = $articleBodyCandidates.Count
+        $articleBodyIndex = 0
+        $ArticleErrors = try {
+            foreach ($Article in $articleBodyCandidates) {
+                try {
+                $articleBodyIndex++
+                if ($articleBodyTotal -gt 0) {
+                    $articleBodyPercent = [math]::Min(99, [math]::Floor(($articleBodyIndex / $articleBodyTotal) * 100))
+                    Write-Progress -Id $articleBodyProgressId -Activity "Preparing article bodies" -Status "Article $articleBodyIndex of $articleBodyTotal`: $($Article.Name)" -PercentComplete $articleBodyPercent
+                }
 
-            $page_out = ''
-            $imagePath = $null
+                $page_out = ''
+                $imagePath = $null
 	    
-            # Check for attachments
-            $attachdir = $Attachfiles | Where-Object { $_.PSIsContainer -eq $true -and $_.Name -match $Article.ITGID }
-            if ($Attachdir) {
-                $InFile = ''
-                $html = ''
-                $rawsource = ''
-            }
+                # Check for attachments
+                $attachdir = $Attachfiles | Where-Object { $_.PSIsContainer -eq $true -and $_.Name -match $Article.ITGID }
+                if ($Attachdir) {
+                    $InFile = ''
+                    $html = ''
+                    $rawsource = ''
+                }
 
 
-            Write-Host "Starting $($Article.Name) in $($Article.Company.CompanyName)" -ForegroundColor Green
+                Write-Host "Starting $($Article.Name) in $($Article.Company.CompanyName)" -ForegroundColor Green
 				
-            $InFile = $Article.FullPath
+                $InFile = $Article.FullPath
 				
-            $html = New-Object -ComObject "HTMLFile"
-            $rawsource = Get-Content -encoding UTF8 -LiteralPath $InFile -Raw
-            if ($rawsource.Length -gt 0) {
-                $source = [regex]::replace($rawsource , '\xa0+', ' ')
-                $src = [System.Text.Encoding]::Unicode.GetBytes($source)
-                $html.write($src)
-                $images = @($html.Images)
+                $rawsource = Get-Content -encoding UTF8 -LiteralPath $InFile -Raw -ErrorAction Stop
+                $html = New-Object -ComObject "HTMLFile" -ErrorAction Stop
+                if ($null -eq $Article.PSObject.Properties['SourceImages']) {
+                    $Article | Add-Member -NotePropertyName SourceImages -NotePropertyValue @(Get-ITGlueArticleSourceImages -Content $rawsource)
+                }
+                if ($rawsource.Length -gt 0) {
+                    $source = [regex]::replace($rawsource , '\xa0+', ' ')
+                    $src = [System.Text.Encoding]::Unicode.GetBytes($source)
+                    $html.write($src)
+                    $images = @($html.Images)
+                    $exportImageTags = @($images | ForEach-Object { [string]$_.outerHTML })
+                    $articleBodyImageTotal = @($images).Count
+                    $articleBodyImageIndex = 0
 
-                foreach ($imageObject in $images) {                    
-                    if (($imageObject.src -notmatch '^http[s]?://') -or ($imageObject.src -match [regex]::Escape($ITGURL))) {
+                    foreach ($imageObject in $images) {
+                        $articleBodyImageIndex++
+                        if ($articleBodyImageTotal -gt 0) {
+                            $articleBodyImagePercent = [math]::Min(99, [math]::Floor(($articleBodyImageIndex / $articleBodyImageTotal) * 100))
+                            Write-Progress -Id $articleBodyImageProgressId -ParentId $articleBodyProgressId -Activity "Processing article images" -Status "Image $articleBodyImageIndex of $articleBodyImageTotal for $($Article.Name)" -PercentComplete $articleBodyImagePercent
+                        }
+
+                    # Reset per-image so resolution and the error message never carry a stale path from a previous image/article
+                    $fullImgUrl = $null; $fullImgPath = $null; $tnImgUrl = $null; $tnImgPath = $null
+                    $matchedImage = $null; $foundFile = $null; $imagePath = $null
+                    $imagePathResolvedFromAttachment = $false
+                    $imageRecovery = $null
+                    $sourceReferences = Get-ITGlueDocumentImageReferences @([string]$imageObject.src, [string]$imageObject.outerHTML)
+                    if (($imageObject.src -notmatch '^http[s]?://') -or ($imageObject.src -match [regex]::Escape($ITGURL)) -or $sourceReferences.Ids.Count -gt 0 -or $sourceReferences.StepIds.Count -gt 0) {
                         $script:HasImages = $true
                         $imgHTML = $imageObject.outerHTML
                         Write-Host "Processing HTML: $imgHTML"
@@ -1956,10 +1848,17 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Articles.json")) {
                         Write-Host "Processing IMG: $tnImgPath"
                         
                         # Some logic to test for the original data source being specified vs the thumbnail. Grab the Thumbnail or final source.
-                        if ($fullImgUrl -and ($foundFile = Get-Item -Path "$fullImgPath*" -ErrorAction SilentlyContinue)) {
+                        if ($fullImgUrl -and ($foundFile = Get-Item -Path ([System.Management.Automation.WildcardPattern]::Escape($fullImgPath) + '*') -ErrorAction SilentlyContinue)) {
                             $imagePath = $foundFile.FullName
-                        } elseif ($tnImgUrl -and ($foundFile = Get-Item -Path "$tnImgPath*" -ErrorAction SilentlyContinue)) {
+                        } elseif ($tnImgUrl -and ($foundFile = Get-Item -Path ([System.Management.Automation.WildcardPattern]::Escape($tnImgPath) + '*') -ErrorAction SilentlyContinue)) {
                             $imagePath = $foundFile.FullName
+                        } elseif ($foundFile = Resolve-ITGlueArticleAttachmentImageFile -Article $Article -SourceValues @($fullImgUrl, $tnImgUrl, $imageObject.src, $imgHTML) -AttachmentFiles $Attachfiles -ExportPath $ITGlueExportPath) {
+                            $imagePath = $foundFile.FullName
+                            $imagePathResolvedFromAttachment = $true
+                            Write-Host "Resolved inline attachment image from article attachments: $imagePath" -ForegroundColor Cyan
+                        } elseif (($imageRecovery = Resolve-ITGlueDocumentImage -Article $Article -SourceValues @($fullImgUrl, $tnImgUrl, [string]$imageObject.src, $imgHTML) -ImageIndex ($articleBodyImageIndex - 1) -ExportImageTags $exportImageTags -Context $documentImageRecoveryContext).File) {
+                            $imagePath = $imageRecovery.File.FullName
+                            Write-Host "Recovered missing document image through the IT Glue API: $imagePath" -ForegroundColor Cyan
                         } else { 
                             Remove-Variable -Name imagePath -ErrorAction SilentlyContinue
                             Remove-Variable -Name foundFile -ErrorAction SilentlyContinue
@@ -1975,6 +1874,8 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Articles.json")) {
                                     Data          = "$InFile"
                                     Hudu_URL      = $Article.HuduObject.url
                                     ITG_URL       = "$ITGURL/$($Article.ITGLocator)"
+                                    ImageSources  = @($fullImgUrl, $tnImgUrl, [string]$imageObject.src, $imgHTML)
+                                    ImageRecoveryReason = $imageRecovery.Reason
                             }
                             $null = $ManualActions.add($ManualLog)
                             continue
@@ -1983,10 +1884,35 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Articles.json")) {
                     if ($imagePath -and (Test-Path $imagePath -ErrorAction SilentlyContinue)) {
                         write-verbose "File present at purported image path: $imagePath... checking for image..."
 
-                            $imageType = Invoke-ImageTest $imagePath
+                            try {
+                                $imageType = Invoke-ImageTest $imagePath -ErrorAction Stop
+                                if ($imageType) {
+                                    write-verbose "$imagePath appears to contain image... normalizing..."
+                                    # Stop on copy/conversion errors inside this helper too.
+                                    $imageInfo = & {
+                                        $ErrorActionPreference = 'Stop'
+                                        Normalize-And-ConvertImage -InputPath $imagePath
+                                    }
+                                }
+                            } catch {
+                                $imagePreparationError = $_.Exception.Message
+                                Write-Warning "Could not prepare image '$imagePath' in article '$($Article.Name)': $imagePreparationError. Continuing with the remaining images."
+                                $ManualLog = [PSCustomObject]@{
+                                    Document_Name = $Article.Name
+                                    Type          = "Article - Image"
+                                    Company_Name  = $Article.Company.CompanyName
+                                    HuduID        = $Article.HuduID
+                                    Field_Name    = "Image"
+                                    Notes         = "Image validation or conversion failed"
+                                    Action        = "Manually upload this image and update the article image URL"
+                                    Data          = "Image: $imagePath; Error: $imagePreparationError"
+                                    Hudu_URL      = $Article.HuduObject.url
+                                    ITG_URL       = "$ITGURL/$($Article.ITGLocator)"
+                                }
+                                $null = $ManualActions.add($ManualLog)
+                                continue
+                            }
                             if ($imageType) {
-                                write-verbose "$imagePath appears to contain image... normalizing..."
-                                $imageInfo = Normalize-And-ConvertImage -InputPath $imagePath
                                 write-verbose "$imagePath => $($imageInfo.FinalPath)"
 
                                 $imagePath = $imageInfo.FinalPath ?? $imagePath
@@ -1994,10 +1920,21 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Articles.json")) {
 
                                 write-verbose "Uploading new/copied ITGlue image $OriginalFullImagePath => $imagePath"
                                 try {
-                                    $UploadImage = New-HuduPublicPhoto -FilePath $imagePath.ToLower() -record_id $Article.HuduID -record_type 'Article'
-                                    $ImageMap["$OriginalFullImagePath"] = "$($UploadImage.public_photo.url)"
+                                    if ($imagePathResolvedFromAttachment) {
+                                        $NewImageURL = Convert-ITGlueArticleAttachmentImageToPublicPhoto -ImageFile (Get-Item -LiteralPath $imagePath) -Article $Article
+                                        $ImageMap["$OriginalFullImagePath"] = $NewImageURL
+                                    } else {
+                                        $UploadImage = New-HuduPublicPhoto -FilePath $imagePath.ToLower() -record_id $Article.HuduID -record_type 'Article' -ErrorAction Stop
+                                        $ImageMap["$OriginalFullImagePath"] = "$($UploadImage.public_photo.url)"
+                                    }
+                                    if ([string]::IsNullOrWhiteSpace([string]$ImageMap["$OriginalFullImagePath"])) { throw 'Hudu returned no image URL' }
                                 } catch {
                     # issue during Upload
+                                    if ($imageRecovery -and $imageRecovery.Record) {
+                                        $imageRecovery.Record.Status = 'UploadFailed'
+                                        $imageRecovery.Record.Problem = 'Recovered image could not be uploaded to Hudu'
+                                        Save-ITGlueDocumentImageRecovery $Article $imageRecovery.Record $documentImageRecoveryContext
+                                    }
                                     $ManualLog = [PSCustomObject]@{
                                         Document_Name = $Article.Name
                                         Type          = "Article - Image"
@@ -2015,10 +1952,17 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Articles.json")) {
                                     continue
                                 }
                                 try {                                    
-                                    $NewImageURL = $UploadImage.public_photo.url.replace($HuduBaseDomain, '')
+                                    if (-not $imagePathResolvedFromAttachment) {
+                                        $NewImageURL = $UploadImage.public_photo.url.replace($HuduBaseDomain, '')
+                                    }
 
                                     # Update the <img> tag src
                                     $imageObject.src = [string]$NewImageURL
+                                    if ($imageRecovery -and $imageRecovery.Record) {
+                                        $imageRecovery.Record.Status = 'Placed'
+                                        $imageRecovery.Record.HuduImageUrl = [string]$NewImageURL
+                                        Save-ITGlueDocumentImageRecovery $Article $imageRecovery.Record $documentImageRecoveryContext
+                                    }
                                     Write-Host "Setting <img>.src to: $NewImageURL"
 
                                     # Try to find a matching <a> link around the image
@@ -2071,6 +2015,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Articles.json")) {
                         }
                     }
                 }
+                Write-Progress -Id $articleBodyImageProgressId -ParentId $articleBodyProgressId -Activity "Processing article images" -Completed
             
                 $page_Source = $html.documentelement.outerhtml
                 $page_out = [regex]::replace($page_Source , '\xa0+', ' ')
@@ -2082,33 +2027,25 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Articles.json")) {
             }
 			
 				
-            $articleUsesGlobalKB = if ($null -ne $Article.PSObject.Properties['IsGlobalKBArticle']) {
-                [bool]$Article.IsGlobalKBArticle
-            } else {
-                [bool]($Article.company.InternalCompany -and -not $PlaceInternalDocsInInternalCompany)
-            }
-
-            if (-not $articleUsesGlobalKB) {
-                $ArticleSplat = @{
-                    article_id = $Article.HuduID
-                    name       = $Article.name
-                    content    = $page_out
-                    company_id = $Article.company.HuduID                   
-                }	
-            } else {
-                $ArticleSplat = @{
-                    article_id = $Article.HuduID
-                    name       = $Article.name
-                    content    = $page_out
-                }	
-            }
-				
-            $null = Set-HuduArticle @ArticleSplat
-            Write-Host "$($Article.name) completed" -ForegroundColor Green
+            $localContentPath = Set-HuduArticleLocalContent -Article $Article -Content $page_out -MigrationLogsPath $MigrationLogs -DebugFolderPath $debugFolder
+            Write-Host "$($Article.name) local article HTML prepared at $localContentPath" -ForegroundColor Green
 		
-            $Article.Imported = "Created-By-Script"
+            $Article.Imported = "Content-Prepared-Locally"
+                } catch {
+                    Write-Warning "Failed to prepare local HTML for article '$($Article.Name)' from '$($Article.FullPath)': $($_.Exception.Message). Continuing with the remaining articles."
+                    [PSCustomObject]@{
+                        ErrorType       = 'Article Content Preparation Failed'
+                        Details         = $_.Exception.Message
+                        InFile          = $Article.FullPath
+                        MigrationObject = $Article
+                    }
+                }
 			
-        } 
+            }
+        } finally {
+            Write-Progress -Id $articleBodyImageProgressId -ParentId $articleBodyProgressId -Activity "Processing article images" -Completed
+            Write-Progress -Id $articleBodyProgressId -Activity "Preparing article bodies" -Completed
+        }
 
         $MatchedArticles | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\Articles.json"
         $ArticleErrors | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\ArticleErrors.json"
@@ -2116,10 +2053,6 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Articles.json")) {
         Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Articles Created Continue?" -DefaultResponse "continue to Passwords, please."
 
     }
-
-}
-
-
 
 ############################### Passwords ###############################
 
@@ -2133,7 +2066,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
 
     #Import Passwords
     Write-Host "Fetching Passwords from IT Glue" -ForegroundColor Green
-    $PasswordSelect = { (Get-ITGluePasswords -page_size 1000 -page_number $i).data }
+    $PasswordSelect = { (Get-ITGluePasswordsWithRetry -page_size 1000 -page_number $i).data }
 
     $ITGPasswords = Import-ITGlueItems -ItemSelect $PasswordSelect -MigrationName 'Passwords'
 
@@ -2146,11 +2079,11 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
 
     try {
         Write-Host "Loading Passwords from CSV for faster import" -foregroundcolor Cyan
-        $ITGPasswordsRaw = Import-CSV -Path "$ITGLueExportPath\passwords.csv"
+        $ITGPasswordsRaw = Import-CSV -Path "$ITGlueExportPath\passwords.csv"
     }
 	catch {
         $ITGPasswordsSingle = foreach ($ITGRawPass in $ITGPasswords) {
-            $ITGPassword = (Get-ITGluePasswords -id $ITGRawPass.id -include related_items).data
+            $ITGPassword = (Get-ITGluePasswordsWithRetry -id $ITGRawPass.id -include related_items).data
             $ITGPassword
         }
         $ITGPasswords = $ITGPasswordsSingle
@@ -2194,7 +2127,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
         )
     }
     foreach ($itgpassword in $PasswordsNotInCSV) {
-        $FullPassword = (Get-ITGluePasswords -id $itgpassword.id -include related_items).data
+        $FullPassword = (Get-ITGluePasswordsWithRetry -id $itgpassword.id -include related_items).data
         [void]$MatchedPasswords.Add(
             [PSCustomObject]@{
                 "Name"       = $itgpassword.attributes.name
@@ -2231,6 +2164,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
 
                     $PasswordableType = 'Asset'
                     $ParentItemID = $null
+                    $RelatedWebsiteID = $null
 		    
                     if ($($unmatchedPassword.ITGObject.attributes."resource-id")) {
 						
@@ -2261,9 +2195,12 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
                             if ($($unmatchedPassword.ITGObject.attributes."resource-type") -eq "domains") {
                                 $ParentItemID = ($MatchedWebsites | Where-Object { $_.ITGID -eq $($unmatchedPassword.ITGObject.attributes."resource-id") }).HuduID
                                 if ($ParentItemID) {
-                                    Write-Host "Matched to $ParentItemID" -ForegroundColor Green
+                                    Write-Host "Matched to website/domain $ParentItemID; creating password at company scope because Hudu asset passwords cannot attach to websites." -ForegroundColor Yellow
+                                    $RelatedWebsiteID = $ParentItemID
+                                    $ParentItemID = $null
+                                    $PasswordableType = $null
                                 } else {
-                                    Write-Host "Could not find asset to Match. ParentID: $($unmatchedPassword.ITGObject.attributes.`"resource-id`")"
+                                    Write-Host "Could not find website/domain to Match. ParentID: $($unmatchedPassword.ITGObject.attributes.`"resource-id`")"
                                     $ManualLog = [PSCustomObject]@{
                                         Document_Name = $unmatchedPassword.ITGObject.attributes.name
                                         Field_Name    = "N/A"
@@ -2296,12 +2233,12 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
                         $validated_otp = "$($unmatchedPassword.ITGObject.attributes.otp_secret)".Trim().ToUpper()
                         if ($validated_otp) {
                             $isValidBase32 = $validated_otp -match '^[A-Z2-7]+$'
-                            $lengthOK = $validated_otp.Length -ge 16 -and $validated_otp.Length -le 80
+                            $lengthOK = $validated_otp.Length -ge 16 -and $validated_otp.Length -le 10000
 
                             $validated_otp = if ($isValidBase32 -and $lengthOK) { $validated_otp } else { $null }
 
                             if (-not ($isValidBase32 -and $lengthOK)) {
-                                Write-Warning "Invalid OTP secret for $($unmatchedPassword.ITGObject.attributes.name): $($unmatchedPassword.ITGObject.attributes.otp_secret)... valid base32? $isValidBase32 length ok? $lengthOK (min / max is 16 / 80 chars)"
+                                Write-Warning "Invalid OTP secret for $($unmatchedPassword.ITGObject.attributes.name): $($unmatchedPassword.ITGObject.attributes.otp_secret)... valid base32? $isValidBase32 length ok? $lengthOK (min / max is 16 / 10000 chars)"
                             }                            
                         }
 
@@ -2310,14 +2247,16 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
                             name              = "$($unmatchedPassword.ITGObject.attributes.name)"
                             company_id        = $company.HuduCompanyObject.ID
                             description       = $unmatchedPassword.ITGObject.attributes.notes
-                            passwordable_type = $PasswordableType
-                            passwordable_id   = $ParentItemID
                             in_portal         = $false
                             password          = $unmatchedPassword.ITGObject.attributes.password
-                            url               = if ($url = $unmatchedPassword.ITGObject.attributes.url) {$url} Else {$unmatchedPassword.ITGObject.attributes.'resource-url'}
+                            url               = if ($url = $unmatchedPassword.ITGObject.attributes.url) {$url} Else {$null}
                             username          = $unmatchedPassword.ITGObject.attributes.username
                             otpsecret         = $validated_otp
 
+                        }
+                        if (-not [string]::IsNullOrWhiteSpace([string]$PasswordableType) -and $ParentItemID) {
+                            $PasswordSplat.passwordable_type = $PasswordableType
+                            $PasswordSplat.passwordable_id = $ParentItemID
                         }
                         if ([string]::IsNullOrWhiteSpace($unmatchedPassword.ITGObject.attributes.password) -or $unmatchedPassword.ITGObject.attributes.password.Length -lt 1) {
                             if ($true -eq $($AllowEmptyPasswords ?? $true)) {
@@ -2345,6 +2284,29 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
                             }
                         }
                         $HuduNewPassword = (New-HuduPassword @PasswordSplat).asset_password 
+                        if ($RelatedWebsiteID -and $HuduNewPassword.id) {
+                            try {
+                                $WebsitePasswordRelation = New-HuduRelation -FromableType 'Website' -FromableID $RelatedWebsiteID -ToableType 'AssetPassword' -ToableID $HuduNewPassword.id -Description 'Imported IT Glue domain password'
+                                if ($WebsitePasswordRelation) {
+                                    Write-Host "Related Website $RelatedWebsiteID to Password $($HuduNewPassword.id)" -ForegroundColor Green
+                                }
+                            } catch {
+                                Write-Warning "Password $($HuduNewPassword.id) was created, but the website relation to $RelatedWebsiteID failed: $_"
+                                $ManualLog = [PSCustomObject]@{
+                                    Document_Name = $unmatchedPassword.ITGObject.attributes.name
+                                    Field_Name    = "N/A"
+                                    Type          = "Domain Password Relation"
+                                    Company_Name  = $company.CompanyName
+                                    HuduID        = $HuduNewPassword.id
+                                    Notes         = "Password was created, but could not be related to its website/domain."
+                                    Action        = "Manually relate password to website/domain"
+                                    Data          = "WebsiteID: $RelatedWebsiteID"
+                                    Hudu_URL      = $HuduNewPassword.url ?? $company.HuduCompanyObject.url
+                                    ITG_URL       = $unmatchedPassword.ITGObject.attributes."parent-url"
+                                }
+                                $null = $ManualActions.add($ManualLog)
+                            }
+                        }
                         $unmatchedPassword.matched = $true
                         $unmatchedPassword.HuduID = $HuduNewPassword.id
                         $unmatchedPassword."HuduObject" = $HuduNewPassword
@@ -2369,174 +2331,106 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
 
     # Save the results to resume from if needed
     $MatchedPasswords | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\Passwords.json"
+    
+    $PasswordLabelTypeCache = @{}
+    $PasswordLabelRequests = @()
+    foreach ($passwordType in $( $($MatchedPasswords | Where-Object { $null -ne $_.huduObject -and $null -ne $_.HuduObject.id }).itgobject.attributes.'password-category-name' | Select-Object -Unique)) {
+        if ([string]::IsNullOrWhiteSpace([string]$passwordType)) { continue }
+
+        foreach ($labelablePassword in $($MatchedPasswords | Where-Object { $_.Itgobject.attributes.'password-category-name' -ieq $passwordType -and $null -ne $_.HuduObject -and $null -ne $_.HuduObject.id })) {
+            $PasswordLabelRequests += [pscustomobject]@{
+                LabelName  = $passwordType
+                RecordType = 'AssetPassword'
+                RecordId   = $labelablePassword.HuduObject.id
+                RecordName = $labelablePassword.Name
+            }
+        }
+    }
+    if ($null -ne $PasswordLabelRequests -and $PasswordLabelRequests.Count -gt 0) {
+        $PasswordLabelResults = Add-HuduMigrationLabels -Labels @($PasswordLabelRequests) -LabelTypeCache $PasswordLabelTypeCache -ThrottleLimit $MigrationParallelismLimit -UseFastLabelCommit $UseFastLabelCommit -CustomHeaders $HuduFastCommitHeaders
+        $PasswordLabelResults | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\PasswordLabels.json"
+    } else {
+        Write-Host "No password labels to add. skipping."; $passwordLabelResults = @();
+    }
     $ManualActions | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\ManualActions.json"
     Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Passwords Finished. Continue?"  -DefaultResponse "continue to Document/Article Updates, please."
 }
+Start-PreloadedRelationDataJob -RelationType Passwords -ItgObjects @($MatchedPasswords) -ITGKey $ITGKey -ITGAPIEndpoint $ITGAPIEndpoint -MigrationLogs $MigrationLogs -ScriptRoot (Join-Path $PSScriptRoot 'Public') -Force:($ResumeFound -ne $true) | Out-Null
 
-############################## Update ITGlue URLs on All Areas to Hudu #######################
-
-$null = Start-MigrationJob -Name "LinkReplacement"
-
-$UpdateArticles = (Get-HuduArticles | Where-Object {$_.content -like "*$ITGURL*"})
-$UpdateAssets = $MatchedAssets | Where-Object {$_.HuduObject.fields.value -like "*$ITGURL*"}
-$UpdatePasswords = $MatchedPasswords | Where-Object {$_.HuduObject.description -like "*$ITGURL*"}
-$UpdateAssetPasswords = $MatchedAssetPasswords | Where-Object {$_.ITGObject.attributes.notes -like "*$ITGURL*"}
-$UpdateCompanyNotes = $MatchedCompanies | Where-Object {$_.HuduCompanyObject.notes -like "*$ITGURL*"}
-
-
-# Articles
-$articlesUpdated = @()
-foreach ($articleFound in $UpdateArticles) {
-    if ($NewContent = Update-StringWithCaptureGroups -inputString $articleFound.content -pattern $RichRegexPatternToMatchSansAssets -type "rich") {
-        $NewContent = Update-StringWithCaptureGroups -inputString $NewContent -pattern $RichRegexPatternToMatchWithAssets -type "rich"
-	$NewContent = Update-StringWithCaptureGroups -inputString $NewContent -pattern $RichDocLocatorUrlPatternToMatch -type "rich"
- 	$NewContent = Update-StringWithCaptureGroups -inputString $NewContent -pattern $RichDocLocatorRelativeURLPatternToMatch -type "rich"
-        Write-Host "Updating Article $($articleFound.name) with replaced Content" -ForegroundColor 'Green'
-	try {
-        $ArticlePost = Set-HuduArticle -Name $articleFound.name -id $articleFound.id -Content $NewContent -ErrorAction Stop
-        $articlesUpdated = $articlesUpdated + @{"status" = "replaced"; "original_article" = $articleFound; "updated_article" = $ArticlePost}
-	} catch { $articlesUpdated = $articlesUpdated + @{"status" = "failed"; "original_article" = $articleFound; "attempted_changes" = $newContent} }
-        }
-    else {
-        Write-Warning "Article $articleFound.id found ITGlue URL but didn't match"
-        $articlesUpdated = $articlesUpdated + @{"status" = "clean"; "original_article" = $articleFound}
-    }
-}
-
-$articlesUpdated | ConvertTo-Json -depth 100 |Out-file "$MigrationLogs\ReplacedArticlesURL.json"
-Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Article URLs Replaced. Continue?"  -DefaultResponse "continue to Assets, please."
-
-# Assets
-$assetsUpdated = @()
-foreach ($assetFound in $UpdateAssets.HuduObject) {
-    $originalAsset = $assetFound
-    $replacedStatus = 'clean'
-    $customFields = @()
-
-    foreach ($field in $assetFound.fields) {
-        # Convert the caption to snake_case to match API expectations for 2.37.1
-        $label = ($field.caption -replace '[^\w\s]', '') -replace '\s+', '_' | ForEach-Object { $_.ToLower() }
-
-        if ($label -in @('itglue_url', 'itglue_id', 'imported_from_itglue') -and $field.value -like "*$ITGURL*") {
-            $NewContent = Update-StringWithCaptureGroups -inputString $field.value -pattern $RichRegexPatternToMatchSansAssets -type "rich"
-            $NewContent = Update-StringWithCaptureGroups -inputString $NewContent -pattern $RichRegexPatternToMatchWithAssets -type "rich"
-
-            if ($NewContent -and $NewContent -ne $field.value) {
-                Write-Host "Replacing Asset $($assetFound.name) field $($field.caption) with updated content" -ForegroundColor 'Red'
-                $customFields += @{ $label = $NewContent }
-                $replacedStatus = 'replaced'
-            } else {
-                $customFields += @{ $label = $field.value }
-            }
-        } else {
-            # For other fields, preserve existing value (optional)
-            $customFields += @{ $label = $field.value }
-        }
-    }
-
-    if ($replacedStatus -eq 'replaced') {
-        Write-Host "Updating Asset $($assetFound.name) with new custom_fields array" -ForegroundColor 'Green'
-        $AssetPost = Invoke-HuduRequest -Method PUT -Resource "api/v1/companies/$($assetFound.company_id)/assets/$($assetFound.id)" -Body @{
-            name              = $assetFound.name
-            asset_layout_id   = $assetFound.asset_layout_id
-            custom_fields     = $customFields
-        }
-    }
-
-    $assetsUpdated += @{
-        status         = $replacedStatus
-        original_asset = $originalAsset
-        updated_asset  = $AssetPost.asset
-    }
-}
-
-$assetsUpdated | ConvertTo-Json -depth 100 |Out-file "$MigrationLogs\ReplacedAssetsURL.json"
-Write-TimedMessage -Timeout 3 -Message  "Snapshot Point: Assets URLs Replaced. Continue?" -DefaultResponse "continue to Passwords Matching, please."
-
-# Passwords
-$passwordsUpdated = @()
-foreach ($passwordFound in $UpdatePasswords.HuduObject) {
-    $NewContent = Update-StringWithCaptureGroups -inputString $passwordFound.description -pattern $TextRegexPatternToMatchSansAssets -type "plain"
-    $NewContent = Update-StringWithCaptureGroups -inputString $NewContent -pattern $TextRegexPatternToMatchWithAssets -type "plain"
-    if ($NewContent) {
-        Write-Host "Updating Password $($passwordFound.name) with updated description" -ForegroundColor 'Green'
-        $passwordsUpdated = $passwordsUpdated + @{"original_password" = $passwordFound; "updated_password" = (Set-HuduPassword -id $passwordFound.id -Description $NewContent).asset_password}
-    }
-}
-$passwordsUpdated | ConvertTo-Json -depth 100 |Out-file "$MigrationLogs\ReplacedPasswordsURL.json"
-Write-TimedMessage -Timeout 3 -Message  "Snapshot Point: Password URLs Replaced. Continue?"  -DefaultResponse "continue to Asset Passwords Matching, please."
-
-# Asset Passwords
-$assetPasswordsUpdated = @()
-foreach ($passwordFound in $UpdateAssetPasswords) {
-    $passwordFound = Get-HuduPasswords -id $passwordFound.HuduID
-    $NewContent = Update-StringWithCaptureGroups -inputString $passwordFound.description -pattern $TextRegexPatternToMatchSansAssets -type "plain"
-    $NewContent = Update-StringWithCaptureGroups -inputString $NewContent -pattern $TextRegexPatternToMatchWithAssets -type "plain"
-    if ($NewContent)   {
-        Write-Host "Updating Asset Password $($passwordFound.name) with updated description" -ForegroundColor 'Green'
-        $assetPasswordsUpdated = $assetPasswordsUpdated + @{"original_password" = $passwordFound; "updated_password" = (Set-HuduPassword -Id $passwordFound.id -Description $NewContent).asset_password}
-    }
-    
-}
-$assetPasswordsUpdated | ConvertTo-Json -depth 100 |Out-file "$MigrationLogs\ReplacedAssetPasswordsURL.json"
-Write-TimedMessage -Timeout 3 -Message  "Snapshot Point: Asset Passwords URLs Replaced. Continue?"  -DefaultResponse "continue to Company Notes, please."
-
-# Company Notes
-$companyNotesUpdated = @()
-foreach ($companyFound in $UpdateCompanyNotes.HuduCompanyObject) {
-    $NewContent = Update-StringWithCaptureGroups -inputString $companyFound.notes -pattern $RichRegexPatternToMatchSansAssets -type "rich"
-    $NewContent = Update-StringWithCaptureGroups -inputString $NewContent -pattern $RichRegexPatternToMatchWithAssets -type "rich"
-    if ($NewContent) {
-        Write-Host "Updating Company $($companyFound.name) with updated notes" -ForegroundColor 'Green'
-        $companyNotesUpdated = $companyNotesUpdated + @{"original_company" = $companyFound; "updated_company" = (Set-HuduCompany -id $companyFound.id -Notes $NewContent).company}
-    }
-
-}
-$companyNotesUpdated | ConvertTo-Json -depth 100 |Out-file "$MigrationLogs\ReplacedCompaniesURL.json"
-Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Company Notes URLs Replaced. Continue?"  -DefaultResponse "continue to Manual Actions, please."
-
-Write-Host "Replacing links to hosted public photos in Hudu Articles"
-if (-not $(get-command -name Set-HuduImageAnchorsReplaced -ErrorAction SilentlyContinue)){. $PSScriptRoot\Public\Set-HuduImageAnchorsReplaced.ps1}
-. $PSScriptRoot\Public\Replace-HardCodedImages.ps1
-
-Get-AllHuduHostedImageAnchorsReplaced -allhuduArticles $(get-huduarticles)
 
 ############################### Wrap-Up ###############################
 
-write-host "wrapup 1/10... setting asset layouts as active, enabling advanced website monitoring features" -ForegroundColor DarkCyan; $null = Start-MigrationJob -Name "Wrap-Up - Layouts";
+# Keep phase ordering and job tracking here; job helpers perform the phase work.
+write-host "wrapup 1/10... setting asset layouts as active, enabling advanced website monitoring features" -ForegroundColor DarkCyan
+$null = Start-MigrationJob -Name "Wrap-Up - Layouts"
 foreach ($layout in Get-HuduAssetLayouts) {write-host "setting $($(Set-HuduAssetLayout -id $layout.id -Active $true).asset_layout.name) as active" }
 if ($true -eq $DisableWebsiteMonitoring) {write-host "leaving websites unmonitored per user-config"} else {$MatchedWebsites.HuduObject | Where-Object {$_.id -and $_.id -gt 0} | Foreach-Object {write-host "Enabling advanced monitoring features for $($(Set-HuduWebsite -id $_.id -EnableDMARC 'true' -EnableDKIM 'true' -EnableSPF 'true' -DisableDNS 'false' -DisableSSL 'false' -DisableWhois 'false' -Paused 'false').name)" -ForegroundColor DarkCyan}}
 
-write-host "wrapup 2/10... adding attachments and replacing any found attachment links (this can take a while)" ; $null = Start-MigrationJob -Name "Wrap-Up - Attachments";
-. .\Add-HuduAttachmentsViaAPI.ps1
-Write-Host "Attachments - enumerating and replacing attachment links in articles"; $null = Start-MigrationJob -Name "Wrap-Up - Attachment Links";
-$replacedAttachmentURLs = Start-HuduAttachmentLinkReplacement
+$null = Start-MigrationJob -Name "Wrap-Up - Asset Content Retry"
+try {
+    . "$PSScriptRoot\Public\Jobs\Invoke-AssetContentRetry.ps1"
+} finally {
+    $null = Complete-MigrationJob -Name "Wrap-Up - Asset Content Retry" -CompletedAt (Get-Date)
+}
 
-write-host "wrapup 3/10... Creating IPAM/Networks and Addresses if user-configured to do so... $($importChecklists)"
+$null = Start-MigrationJob -Name "LinkReplacement"
+. "$PSScriptRoot\Public\Jobs\Invoke-InitialLinkReplacements.ps1"
+Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Company Notes URLs Replaced. Continue?"  -DefaultResponse "continue to Manual Actions, please."
+$ManualActions | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\ManualActions.json"
+
+
+write-host "wrapup 2/10... adding attachments and replacing any found attachment links (this can take a while)"
+$null = Start-MigrationJob -Name "Wrap-Up - Attachments"
+. (Join-Path $PSScriptRoot 'Add-HuduAttachmentsViaAPI.ps1')
+
+Write-Host "Articles - replacing IT Glue links, hard-coded images, attachment links, and hosted image anchors in one pass"
+$null = Start-MigrationJob -Name "Wrap-Up - Article Link Replacement"
+if (-not (Get-Command -Name Set-HuduImageAnchorsReplaced -ErrorAction SilentlyContinue)) {
+    . (Join-Path $PSScriptRoot 'Public/Set-HuduImageAnchorsReplaced.ps1')
+}
+. "$PSScriptRoot\Public\Jobs\Invoke-LinkReplacement.ps1"
+
+$null = Start-MigrationJob -Name "Wrap-Up - Article Content Commit"
+try {
+    . "$PSScriptRoot\Public\Jobs\Invoke-ArticleContentCommit.ps1"
+} finally {
+    $null = Complete-MigrationJob -Name "Wrap-Up - Article Content Commit" -CompletedAt (Get-Date)
+}
+
+Write-Host "Assets - replacing rich text image and attachment links now that upload maps are available"
+$null = Start-MigrationJob -Name "Wrap-Up - Asset Link Replacement"
+. "$PSScriptRoot\Public\Jobs\Invoke-AssetRichTextLinkReplacement.ps1" -AttachmentUrlMapForReplacement $AttachmentUrlMapForReplacement -AttachmentUrlLookupForReplacement $AttachmentUrlLookupForReplacement
+$null = Complete-MigrationJob -Name "Wrap-Up - Asset Link Replacement" -CompletedAt (Get-Date)
+Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Articles, attachments, and asset link replacements completed. Continue?" -DefaultResponse "continue to Manual Actions, please."
+$ManualActions | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\ManualActions.json"
+
+
+write-host "wrapup 3/10... Creating IPAM/Networks and Addresses if user-configured to do so... $($ImportConfigInterfaces)"
 if ($true -eq $ImportConfigInterfaces){
     write-host "Calculations for addresses can take a while. Please be patient. If it looks like it's stuck, it's just crunching numbers from your $($MatchedConfigurations.count) possible configurations"; $null = Start-MigrationJob -Name "Wrap-Up - IPAM/Networks/Addresses";
-    $MatchedInterfaces = Invoke-HuduConfigurationIPAMSync -MatchedConfigurations $MatchedConfigurations
+    $ipamCompanyIds = @($CompaniesToMigrate.HuduID | Where-Object { [int]$_ -gt 0 } | ForEach-Object { [int]$_ } | Select-Object -Unique)
+    $ipamMigrationItems = @($MatchedConfigurations) + @($MatchedLocations) + @($MatchedContacts) + @($MatchedAssets)
+    $ipamAssets = @(Get-OmniIPAMMigrationAsset -MigrationItems $ipamMigrationItems -AllowedCompanyId $ipamCompanyIds)
+    $MatchedInterfaces = @(Invoke-OmniIPAMSyncByAssetLayout -IPAddressFieldLabels $IPaddressFieldLabels -HostnameFieldLabels $HostnameFieldLabels -DefaultGatewayFieldLabels $gatewayFieldLabels -AssetLayouts $MatchedLayouts.HuduObject -CachedAssets $ipamAssets -AllowedCompanyId $ipamCompanyIds)
 }
 
 write-host "wrapup 4/10... $(if ($true -eq $allowSettingFlagsAndTypes) {"Setting"} else {"Skipping"}) optional flags and flag types..."
 if ($true -eq $allowSettingFlagsAndTypes){
     $null = Start-MigrationJob -Name "Wrap-Up - Flags and Flag Types";
-    . .\public\Add-HuduFlagsFlagtypes.ps1
+    . .\public\jobs\Add-HuduFlagsFlagtypes.ps1
 }
 
-write-host "wrapup 5/10... Setting Standalone articles with attachments to filename..."; $null = Start-MigrationJob -Name "Wrap-Up - Articles as Attachments";
-foreach ($a in $(Get-HuduArticles | where-object {$_.content -eq "Empty Document in IT Glue Export - Please Check IT Glue" -and $_.name -ilike "*.*"})){Set-HuduArticle -id $a.id -content "Please see attached file, $($a.name)"}
-if (get-command -name Set-HapiErrorsDirectory -ErrorAction SilentlyContinue){try {Set-HapiErrorsDirectory -skipRetry $false} catch {}}
+write-host "wrapup 5/10... Standalone article attachment placeholders were handled during local article commit"; $null = Start-MigrationJob -Name "Wrap-Up - Articles as Attachments";
 
 write-host "wrapup 6/10... Placing password folders if user-configured to do so... $($importPasswordFolders)"
 if ($true -eq $importPasswordFolders){
     $null = Start-MigrationJob -Name "Wrap-Up - Password Folders";
-    . .\public\Process-PasswordFolders.ps1
+    . .\public\Jobs\Process-PasswordFolders.ps1
 }
 write-host "wrapup 7/10... Placing checklists / checklist templates if user-configured to do so... $($importChecklists)"
 if ($true -eq $importChecklists){
     $null = Start-MigrationJob -Name "Wrap-Up - Checklists";
-    . .\public\Process-Checklists.ps1
+    . .\public\Jobs\Process-Checklists.ps1
 }
 
 write-host "wrapup 8/10... adding missing relations (this can take a long while). Some errors may appear but can be safely ignored."  -ForegroundColor DarkCyan; $null = Start-MigrationJob -Name "Wrap-Up - Relations";
@@ -2545,23 +2439,7 @@ if (get-command -name Set-HapiErrorsDirectory -ErrorAction SilentlyContinue){try
 . .\Get-MissingRelations.ps1
 
 write-host "wrapup 9/10... archiving items..."  -ForegroundColor DarkCyan; $null = Start-MigrationJob -Name "Wrap-Up - Archiving Items";
-$DocsCsv = import-csv "$ITGLueExportPath\documents.csv"
-$ArchivedPasswords = $MatchedPasswords | Where-Object {$_.itgobject.attributes.archived -eq $true}
-$ArchivedConfigurations = $MatchedConfigurations | Where-Object {$_.ITGObject.attributes.archived -eq $true}    
-$ArchivedAssets = $MatchedAssets | Where-Object {$_.ITGObject.attributes.archived -eq $true}
-
-$ptaresults = $ArchivedPasswords | ForEach-Object {if ($_.huduid -and $_.huduid -gt 0) {Set-HuduPasswordArchive -id $_.huduid -Archive $true}}
-$ctaresults = $ArchivedConfigurations |ForEach-Object {if ($_.huduid -and $_.huduid -gt 0) {Set-HuduAssetArchive -Id $_.huduid -CompanyId $_.huduobject.company_id -Archive $true}}
-$ataresults = $ArchivedAssets |ForEach-Object {if ($_.huduid -and $_.huduid -gt 0) {Set-HuduAssetArchive -Id $_.huduid -CompanyId $_.huduobject.company_id -Archive $true}}
-$documentsForArchive =  $($matchedarticles | Where-Object {@($($($DocsCsv) | Where-Object {$_.archived -ne "No"}) | ForEach-Object {"$($_.id)"}) -contains [string]($_.ITGID)})
-$documentArchiveResults = foreach ($doc in $documentsForArchive) {if ($doc.huduid -and $doc.huduid -gt 0) {Set-HuduArticleArchive -id $doc.huduid -Archive $true -confirm:$false}};
-foreach ($obj in @(
-    @{Name = "passwords";       Archived = $ptaresults ?? @() },
-    @{Name = "configs";         Archived = $ctaresults ?? @() },
-    @{Name = "assets";          Archived = $ataresults ?? @() },
-    @{Name = "docs";            Archived = $documentArchiveResults ?? @() })) {
-    $obj.Archived | ConvertTo-Json -depth 75 | Out-File $(join-path $settings.MigrationLogs "archived-$($obj.Name).json")
-}
+. "$PSScriptRoot\Public\Jobs\Invoke-WrapUpArchiving.ps1"
 
 write-host "wrapup 10/10... $(if ($true -eq ($shouldRunVaultJob ?? $false)) {"Running"} else {"Skipping"}) vault job to update vaulted passwords with real values..."
 if ($true -eq ($shouldRunVaultJob ?? $false)){
@@ -2571,6 +2449,8 @@ if ($true -eq ($shouldRunVaultJob ?? $false)){
 } else {
     $null = Complete-MigrationJob -Name "Wrap-Up - Archiving Items" -CompletedAt $(Get-Date)
 }
+
+. "$PSScriptRoot\Public\Jobs\Write-PublicITGlueArticlesReport.ps1"
 
 ############################### End ###############################
 
@@ -2591,27 +2471,45 @@ $GlobalProcessTemplatesMigrated = @($MatchedChecklistsForSummary | Where-Object 
 $CompanyProcessTemplatesMigrated = @($MatchedChecklistsForSummary | Where-Object { $_.HuduProcedure -and $_.HuduProcedure.company_id }).Count
 $ProcessRunsMigrated = @($MatchedChecklistsForSummary | Where-Object { $_.HuduProcedureRun -and $_.HuduProcedureRun.id }).Count
 
+$MigratedArticleCount = @($MatchedArticles | Where-Object { [int]($_.HuduID) -gt 0 }).Count
+# ImageMap counts distinct mapped source paths, not every image occurrence in article HTML.
+$ArticleImageCount = if ($ImportArticles -eq $true) { $ImageMap.Count ?? 0 } else { 0 }
+$ArticleImagesPerArticle = if ($ImportArticles -eq $true -and $MigratedArticleCount -gt 0) {
+    [math]::Round($ArticleImageCount / $MigratedArticleCount, 2)
+} else {
+    'N/A'
+}
+
 $migratedItems = [ordered]@{
     'Companies Migrated'                         = Get-SafeCount $($MatchedCompanies | where-object {[int]($_.HuduID) -gt 0})
     'Locations Migrated'                         = Get-SafeCount $($MatchedLocations | where-object {[int]($_.HuduID) -gt 0})
     'Websites Migrated'                          = Get-SafeCount $($MatchedWebsites | where-object {[int]($_.HuduID) -gt 0})
     'Configurations Migrated'                    = Get-SafeCount $($MatchedConfigurations | where-object {[int]($_.HuduID) -gt 0})
-    'IPAM Interfaces/Networks/Addresses Migrated'= Get-SafeCount $MatchedInterfaces
+    'IPAM Interfaces/Networks/Addresses Migrated'= $($MatchedInterfaces.ProcessedAssetCount | Measure-Object -Sum).sum ?? 0
     'Contacts Migrated'                          = Get-SafeCount $($MatchedContacts | where-object {[int]($_.HuduID) -gt 0})
     'Layouts Migrated'                           = Get-SafeCount $($MatchedLayouts | where-object {[int]($_.HuduID) -gt 0})
     'Assets Migrated'                            = Get-SafeCount $($MatchedAssets | where-object {[int]($_.HuduID) -gt 0})
-    'Articles Migrated'                          = Get-SafeCount $($MatchedArticles | where-object {[int]($_.HuduID) -gt 0})
+    'Articles Migrated'                          = $MigratedArticleCount
+    'Article Images Mapped'                      = $ArticleImageCount
+    'Mapped Images Per Article'                 = $ArticleImagesPerArticle
+    'Standalone Image Articles Converted To Photos' = Get-SafeCount $($MatchedArticles | Where-Object { $true -eq $_.StandaloneImageArticlePhotoCreated })
     'Passwords Migrated'                         = Get-SafeCount $MatchedPasswords
     'Password Folders Migrated'                  = Get-SafeCount $($MatchedPasswordFolders | where-object {[int]($_.HuduPasswordFolder.ID) -gt 0})
     'Passwords From Vault'                       = $VaultedPasswords.count ?? 0
     'Passwords Left Unvaulted'                   = ([int]($VaultedPasswords.count ?? 0) - [int]($unvaultedMatches.count ?? 0))
     'Relations Created'                          = Get-SafeCount $NewRelationsCreated
-    'Upload Fields Migrated'                     = $MatchedUploadFields.count ?? 0
-    'Upload Fields Unresolved'                   = $UnresolvedUploadFields.count ?? 0
+    'Upload Field Files Migrated'                = $MatchedUploadFields.count ?? 0
+    'Upload Field Files Unresolved'              = $UnresolvedUploadFields.count ?? 0
     'Checklists / Checklist Templates Migrated'  = Get-SafeCount ($MatchedChecklists ?? @())
     'Hudu Global Process Templates Migrated'     = $GlobalProcessTemplatesMigrated
     'Hudu Company Process Templates Migrated'    = $CompanyProcessTemplatesMigrated
     'Hudu Process Runs Migrated'                 = $ProcessRunsMigrated
+    'Manual Actions Count'                       = $($ManualActions.GetEnumerator() | Measure-Object).count
+    'Manual Action Categories'                   = $($ManualActions.GetEnumerator().type | Select-Object -Unique | Measure-Object).count
+"Locations Had $($(@($LocationLabelResults.HuduLabel.label_type_id) | Select-Object -Unique).Count) Label Types applied" = @($LocationLabelResults).Count
+"Configurations Had $($(@($ConfigurationLabelResults.HuduLabel.label_type_id) | Select-Object -Unique).Count) Label Types applied" = @($ConfigurationLabelResults).Count
+"Contacts Had $($(@($ContactLabelResults.HuduLabel.label_type_id) | Select-Object -Unique).Count) Label Types applied" = @($ContactLabelResults).Count
+"Passwords Had $($(@($PasswordLabelResults.HuduLabel.label_type_id) | Select-Object -Unique).Count) Label Types applied" = @($PasswordLabelResults).Count
 }
 
 $archivedItems = [ordered]@{
@@ -2619,8 +2517,9 @@ $archivedItems = [ordered]@{
     'Configurations Archived'  = $ctaresults.count ?? 0
     'Assets Archived'          = $ataresults.count ?? 0
     'Documents Archived'       = $documentArchiveResults.count ?? 0
+    'Standalone Image Articles Archived' = $standaloneImageArticleArchiveResults.count ?? 0
 }
-$MigrationSummary = "$(Format-MigrationSummary -ScriptStartTime $ScriptStartTime -CompletedAt $CompletedAt -Duration $Duration -DebugFolder ($debugFolder ?? "$PSScriptRoot\debug") -MigrationLogs ($MigrationLogs ?? "$PSScriptRoot\debug\logs") -migratedItems $migratedItems -archivedItems $archivedItems)"
+$MigrationSummary = "$(Format-MigrationSummary -ScriptStartTime $ScriptStartTime -CompletedAt $CompletedAt -Duration $Duration -DebugFolder ($debugFolder ?? "$PSScriptRoot\debug") -MigrationLogs ($MigrationLogs ?? "$PSScriptRoot\debug\logs") -EstimatedCompletionAt $estimatedCompletionAt -EstimatedDuration $estimatedJobDuration -EstimateCommitWorkerCount $estimateParams.CommitWorkerCount -migratedItems $migratedItems -archivedItems $archivedItems)"
 if ($JobDurationReport.Count -gt 0) {
     $MigrationSummary = @(
         $MigrationSummary
@@ -2628,6 +2527,10 @@ if ($JobDurationReport.Count -gt 0) {
         'Job Durations'
         '-------------------------------------------------------'
         $JobDurationSummary
+        '-------------------------------------------------------'
+        'Paralellism Settings'
+        '-------------------------------------------------------'
+        $ParalellismSettingsInfo        
     ) -join [Environment]::NewLine
 
     $JobDurationReport | ConvertTo-Json -Depth 5 | Out-File "$MigrationLogs\JobDurations.json" -Encoding utf8
@@ -2637,5 +2540,5 @@ $MigrationSummary | Out-File -FilePath "$MigrationLogs\MigrationSummary.txt" -En
 Format-ManualActionsReport -ManualActions $ManualActions -OutputPath "$MigrationLogs\ManualActions.html" -summary $MigrationSummary
 Write-Host $MigrationSummary -ForegroundColor DarkCyan
 
-Write-TimedMessage -Message "Press any key to view manual actions" -Timeout 5  -DefaultResponse "continue, view generative Manual Actions webpage, please."
+Write-TimedMessage -Message "Press any key to view manual actions" -Timeout 3  -DefaultResponse "continue, view generative Manual Actions webpage, please."
 Start-Process "$MigrationLogs\ManualActions.html"

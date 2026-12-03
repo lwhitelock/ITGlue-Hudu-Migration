@@ -25,6 +25,106 @@ function Normalize-String {
     }
     return "$ascii$extension"
 }
+function Get-RandomHexColor {
+    '#{0:X6}' -f [System.Security.Cryptography.RandomNumberGenerator]::GetInt32(0x1000000)
+}
+
+function Get-ParalellismSettingsInfo {
+    param (
+        [int]$MigrationParallelismLimit=1
+    )
+    return @"
+MigrationParallelismLimit: $MigrationParallelismLimit
+"@
+}
+
+function Get-HuduAssetFieldLabel {
+    param(
+        [AllowNull()]
+        $Field
+    )
+
+    foreach ($candidate in @($Field.label, $Field.field_name, $Field.fieldName, $Field.name, $Field.caption)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$candidate)) {
+            return [string]$candidate
+        }
+    }
+
+    return $null
+}
+
+function Get-NormalizedHuduFieldLabel {
+    param(
+        [AllowNull()]
+        [string]$Label
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Label)) {
+        return $null
+    }
+
+    return ($Label.Trim() -replace '[^\w\s]', '' -replace '\s+', '_').ToLower()
+}
+
+function New-HuduRichTextFieldLookup {
+    param(
+        [AllowNull()]
+        $LayoutFields
+    )
+
+    $lookup = @{}
+    foreach ($field in @($LayoutFields)) {
+        $huduField = $field.HuduLayoutField
+        $fieldType = $huduField.field_type ?? $field.FieldType
+        if ($fieldType -ne 'RichText') {
+            continue
+        }
+
+        $layoutId = [string]($field.HuduLayoutID ?? $huduField.asset_layout_id)
+        if ([string]::IsNullOrWhiteSpace($layoutId)) {
+            continue
+        }
+
+        if (-not $lookup.ContainsKey($layoutId)) {
+            $lookup[$layoutId] = @{}
+        }
+
+        foreach ($label in @($huduField.label, $field.FieldName, $field.HuduParsedName)) {
+            $normalized = Get-NormalizedHuduFieldLabel -Label ([string]$label)
+            if ($normalized) {
+                $lookup[$layoutId][$normalized] = $true
+            }
+        }
+    }
+
+    return $lookup
+}
+
+function Test-HuduAssetFieldIsRichText {
+    param(
+        [AllowNull()]
+        $Field,
+
+        [AllowNull()]
+        [hashtable]$RichTextFieldLookup,
+
+        [AllowNull()]
+        $AssetLayoutId
+    )
+
+    if (($Field.field_type ?? $Field.fieldType ?? $Field.type) -ieq 'RichText') {
+        return $true
+    }
+
+    $layoutId = [string]$AssetLayoutId
+    if ([string]::IsNullOrWhiteSpace($layoutId) -or -not $RichTextFieldLookup.ContainsKey($layoutId)) {
+        return $false
+    }
+
+    $fieldLabel = Get-HuduAssetFieldLabel -Field $Field
+    $normalizedLabel = Get-NormalizedHuduFieldLabel -Label $fieldLabel
+    return ($normalizedLabel -and $RichTextFieldLookup[$layoutId].ContainsKey($normalizedLabel))
+}
 
 function Set-ReleaseArtifact {
     Remove-Item -Path "$($(get-childitem -path "." -Recurse -Directory "artifacts" | Select-Object -first 1).fullname)\*.txt" -Force -ErrorAction SilentlyContinue
@@ -37,7 +137,6 @@ function Get-ReleaseArtifact {
     }
     return "$(Get-Content -Path $artifact.FullName)"
 }
-
 
 function Get-GitCheckoutInfo {
     [CmdletBinding()]
@@ -67,6 +166,67 @@ function Get-GitCheckoutInfo {
     finally {
         Pop-Location
     }
+}
+
+function Set-MigrationRecord {
+    [CmdletBinding()]
+    param(
+        [string]$HuduBaseUrl = $(Get-HuduBaseURL),
+        [securestring]$HuduApiKey = $(Get-HuduApiKey),
+        [string]$CheckOutinfo = $(Get-GitCheckoutInfo),
+        [bool]$selfService = $([bool]::Parse(($env:selfservicemigration ?? "true"))),
+        [string]$product = "ITG"
+
+    )
+    $response = $null
+    $resolvedBaseUrl = $null
+    $resolvedApiKey = $null
+    $requestUri = $null
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($HuduBaseUrl)) {
+            throw "Hudu base URL is not set."
+        }
+
+        if ($null -eq $HuduApiKey) {
+            throw "Hudu API key is not set."
+        }
+
+        $resolvedBaseUrl = $HuduBaseUrl.TrimEnd('/')
+        $resolvedApiKey = (New-Object PSCredential 'user', $HuduApiKey).GetNetworkCredential().Password
+
+        if ([string]::IsNullOrWhiteSpace($resolvedApiKey)) {
+            throw "Resolved Hudu API key is empty."
+        }
+        $requestBody = @{
+            product = $product
+            self_service = $selfService
+            version = $CheckOutinfo
+        }
+        $requestJson = $requestBody | ConvertTo-Json -Depth 5
+
+        $requestUri = "$resolvedBaseUrl/api/v1/migrations"
+        $response = Invoke-WebRequest `
+            -Method Post `
+            -Body $requestJson `
+            -Uri $requestUri `
+            -Headers @{ 'x-api-key' = $resolvedApiKey; 'Accept' = 'application/json' } `
+            -ContentType 'application/json; charset=utf-8' `
+            -SkipHttpErrorCheck `
+            -ErrorAction Stop
+
+        $statusCode = [int]$response.StatusCode
+        if ($statusCode -lt 200 -or $statusCode -ge 300) {
+            Write-Warning "Migration telemetry endpoint returned HTTP $statusCode at $requestUri. Response: $($response.Content)"
+        }
+
+     
+    } catch {
+       write-warning $_.exception.message
+       return $false
+    }
+
+    return $true
 }
 
 function Limit-FilenameLength {
@@ -126,9 +286,25 @@ function remove-hudupasswordfromfolder {
         [Parameter(Mandatory = $true)]
         [Int]$Id
     )
-    $AssetPassword = [ordered]@{asset_password = $(Get-HuduPasswords -Id $Id) }
-    $AssetPassword.asset_password | Add-Member -MemberType NoteProperty -Name password_folder_id -Force -Value $null
-    Invoke-HuduRequest -Method put -Resource "/api/v1/asset_passwords/$Id" -Body $($AssetPassword | ConvertTo-Json -Depth 10)
+    if ($Id -lt 1) {
+        throw "Refusing to update Hudu password without a valid id. Resolved id was '$Id'."
+    }
+
+    $passwordResponse = Get-HuduPasswords -Id $Id
+    $assetPassword = if ($null -ne $passwordResponse.PSObject.Properties['asset_password']) {
+        $passwordResponse.asset_password
+    } elseif ($null -ne $passwordResponse.PSObject.Properties['asset_passwords']) {
+        @($passwordResponse.asset_passwords) | Where-Object { [int]$_.id -eq $Id } | Select-Object -First 1
+    } else {
+        $passwordResponse
+    }
+
+    if ($null -eq $assetPassword -or @($assetPassword).Count -ne 1) {
+        throw "Expected one Hudu password for id $Id, received $(@($assetPassword).Count)."
+    }
+
+    $assetPassword | Add-Member -MemberType NoteProperty -Name password_folder_id -Force -Value $null
+    Invoke-HuduRequest -Method put -Resource "/api/v1/asset_passwords/$Id" -Body $(@{asset_password = $assetPassword} | ConvertTo-Json -Depth 10)
 }
 
 function New-HuduGlobalPasswordFolder {
@@ -605,6 +781,69 @@ return $($choices | ForEach-Object {
 
 }
 
+function Write-InternalCompanyValidationError {
+    param (
+        [AllowNull()]
+        [object[]]$Matches,
+
+        [Parameter(Mandatory)]
+        [string]$InternalCompany
+    )
+
+    $matchCount = @($Matches | Where-Object { $null -ne $_ }).Count
+    if ($matchCount -gt 1) {
+        Write-Host "Found $matchCount organizations matching the internal company name '$InternalCompany'." -ForegroundColor Yellow
+    }
+    elseif ($matchCount -eq 0) {
+        Write-Host "No organizations matched the internal company name '$InternalCompany' (0 matches)." -ForegroundColor Yellow
+    }
+}
+
+function Resolve-InternalCompany {
+    param (
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [object[]]$Companies,
+
+        [Parameter(Mandatory)]
+        [string]$InternalCompany,
+
+        [switch]$NonInteractive
+    )
+
+    $companiesInScope = @($Companies | Where-Object { $null -ne $_ })
+    $internalMatches = @($companiesInScope | Where-Object { $_.InternalCompany -eq $true })
+    if ($internalMatches.Count -eq 1) { return $internalMatches[0] }
+
+    Write-InternalCompanyValidationError -Matches $internalMatches -InternalCompany $InternalCompany
+    if ($companiesInScope.Count -eq 0) { throw 'No companies are available in the migration scope to select as the internal company.' }
+    if ($NonInteractive) {
+        throw "Internal company '$InternalCompany' has $($internalMatches.Count) matches. Run interactively to select the internal company."
+    }
+
+    $choices = if ($internalMatches.Count -gt 1) { $internalMatches } else { $companiesInScope }
+    $options = @($choices | Sort-Object CompanyName, ITGID | ForEach-Object {
+        [pscustomobject]@{
+            OptionMessage = "$($_.CompanyName) (ITGlue ID: $($_.ITGID))"
+            Company = $_
+        }
+    })
+    $message = if ($internalMatches.Count -gt 1) {
+        'Select your internal company from the matching organizations'
+    } else {
+        'Select your internal company from the organizations in this migration'
+    }
+    $selection = Select-ObjectFromList -objects $options -message $message -allowNull $false
+    if ($null -eq $selection -or $null -eq $selection.PSObject.Properties['Company'] -or
+        @($choices | Where-Object { [object]::ReferenceEquals($_, $selection.Company) }).Count -ne 1) {
+        throw 'No valid internal company was selected.'
+    }
+    foreach ($company in $companiesInScope) {
+        $company.InternalCompany = [object]::ReferenceEquals($company, $selection.Company)
+    }
+    return $selection.Company
+}
+
 function Get-SafeCount {
     param(
         [AllowNull()]
@@ -622,6 +861,9 @@ function Format-MigrationSummary {
 
         [string]$DebugFolder = "$PSScriptRoot\debug",
         [string]$MigrationLogs = "$PSScriptRoot\debug\logs",
+        [Nullable[datetime]]$EstimatedCompletionAt = $null,
+        [Nullable[timespan]]$EstimatedDuration = $null,
+        [Nullable[int]]$EstimateCommitWorkerCount = $null,
         $migratedItems,
         $archivedItems
     )
@@ -643,6 +885,16 @@ function Format-MigrationSummary {
     $lines.Add("Started At:   $ScriptStartTime")
     $lines.Add("Completed At: $CompletedAt")
     $lines.Add("Duration:     $($Duration.ToString('hh\:mm\:ss'))")
+    if ($PSBoundParameters.ContainsKey('EstimatedCompletionAt') -and $null -ne $EstimatedCompletionAt) {
+        $estimateDelta = $CompletedAt - [datetime]$EstimatedCompletionAt
+        $estimateDeltaLabel = if ($estimateDelta.TotalSeconds -gt 0) { 'late' } elseif ($estimateDelta.TotalSeconds -lt 0) { 'early' } else { 'exact' }
+        $estimateDeltaDuration = $estimateDelta.Duration()
+        $estimateDurationText = if ($PSBoundParameters.ContainsKey('EstimatedDuration') -and $null -ne $EstimatedDuration) { " ($(([timespan]$EstimatedDuration).ToString('hh\:mm\:ss')) estimated duration)" } else { '' }
+        $estimateWorkerText = if ($PSBoundParameters.ContainsKey('EstimateCommitWorkerCount') -and $null -ne $EstimateCommitWorkerCount) { " using $EstimateCommitWorkerCount commit worker(s)" } else { '' }
+
+        $lines.Add("Estimated Finish: $EstimatedCompletionAt$estimateDurationText$estimateWorkerText")
+        $lines.Add("Finish vs Estimate: $($estimateDeltaDuration.ToString('hh\:mm\:ss')) $estimateDeltaLabel")
+    }
     $lines.Add("Git Info:     $(Get-GitCheckoutInfo)")
     $lines.Add("Hudu Host:    $(Get-HuduBaseurl)")
     $lines.Add("Hudu Version: $($CurrentVersion ?? ([version]$(Get-HuduAppInfo).version))")

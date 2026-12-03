@@ -29,3 +29,10 @@ masonz
 */settings/*
 release/artifacts/2026*
 .DS_Store
+migration.ps1
+testdl.ps1
+payload*
+*.json
+numresults.csv
+tests/ITGluePasswordRetry.Tests.ps1
+tests/NumberPreparationConcurrency.Tests.ps1

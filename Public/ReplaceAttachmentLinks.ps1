@@ -97,12 +97,106 @@ param(
 )
     if ([string]::IsNullOrWhiteSpace($Content)) { return @() }
 
-    $AttachmentPattern = '(?:https?://[^"''\s<>]+)?/attachments/\d{1,20}(?:\?preview=(?:1|true))?'
+    $AttachmentPattern = '(?:https?://[^"''\s<>]+)?/(?:attachments/\d{1,20}(?:\?preview=(?:1|true))?|[0-9]{1,20}/(?:docs|passwords|configurations|assets)/[^"''<>]*/files/[^"''<>]+)'
     @(
         [regex]::Matches($Content, $AttachmentPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase) |
             ForEach-Object { $_.Value } |
             Select-Object -Unique
     )
+}
+
+function New-AttachmentUrlReplacementLookup {
+param(
+    [hashtable]$UrlMap
+)
+    $Lookup = @{}
+
+    foreach ($OriginalUrl in @($UrlMap.Keys)) {
+        if ([string]::IsNullOrWhiteSpace([string]$OriginalUrl) -or [string]::IsNullOrWhiteSpace([string]$UrlMap[$OriginalUrl])) { continue }
+
+        foreach ($Candidate in @(Get-AttachmentUrlReplacementCandidates -OriginalUrl $OriginalUrl)) {
+            if ([string]::IsNullOrWhiteSpace([string]$Candidate.Url)) { continue }
+
+            $Lookup[[string]$Candidate.Url] = [pscustomobject]@{
+                OriginalUrl    = [string]$OriginalUrl
+                ReplacementUrl = [string]$UrlMap[$OriginalUrl]
+                IsHtmlEncoded  = [bool]$Candidate.IsHtmlEncoded
+            }
+        }
+    }
+
+    return $Lookup
+}
+
+function Get-ContentAttachmentUrlCandidates {
+param(
+    [AllowEmptyString()]
+    [string]$Content
+)
+    if ([string]::IsNullOrWhiteSpace($Content)) { return @() }
+
+    $Candidates = [System.Collections.ArrayList]@()
+    $AttributePattern = '\b(?:href|src)\s*=\s*["''](?<Url>[^"'']*(?:/attachments/|/files/)[^"'']*)["'']'
+    foreach ($Match in [regex]::Matches($Content, $AttributePattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        $null = $Candidates.Add($Match.Groups['Url'].Value)
+    }
+
+    foreach ($Url in @(Get-ITGlueAttachmentUrls -Content $Content)) {
+        $null = $Candidates.Add($Url)
+    }
+
+    @($Candidates | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique | Sort-Object Length -Descending)
+}
+
+function Update-ContentWithAttachmentUrlLookup {
+param(
+    [AllowEmptyString()]
+    [string]$Content,
+    [hashtable]$Lookup
+)
+    $NewContent = $Content
+    $Replacements = @()
+
+    foreach ($MatchedUrl in @(Get-ContentAttachmentUrlCandidates -Content $Content)) {
+        $LookupRecord = $Lookup[$MatchedUrl]
+
+        if (-not $LookupRecord) {
+            $DecodedUrl = [System.Net.WebUtility]::HtmlDecode($MatchedUrl)
+            if ($DecodedUrl -and $DecodedUrl -ne $MatchedUrl) {
+                $LookupRecord = $Lookup[$DecodedUrl]
+            }
+        }
+
+        if (-not $LookupRecord) { continue }
+
+        $ReplacementUrl = if ($MatchedUrl -eq [System.Net.WebUtility]::HtmlEncode($MatchedUrl)) {
+            $LookupRecord.ReplacementUrl
+        } else {
+            [System.Net.WebUtility]::HtmlEncode($LookupRecord.ReplacementUrl)
+        }
+
+        $CandidatePattern = [regex]::Escape($MatchedUrl)
+        $Count = [regex]::Matches($NewContent, $CandidatePattern).Count
+        if ($Count -lt 1) { continue }
+
+        $NewContent = [regex]::Replace(
+            $NewContent,
+            $CandidatePattern,
+            [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $ReplacementUrl }
+        )
+        $Replacements += [pscustomobject]@{
+            OriginalUrl    = $LookupRecord.OriginalUrl
+            MatchedUrl     = $MatchedUrl
+            ReplacementUrl = $ReplacementUrl
+            Count          = $Count
+        }
+    }
+
+    [pscustomobject]@{
+        Content      = $NewContent
+        Changed      = ($NewContent -ne $Content)
+        Replacements = $Replacements
+    }
 }
 
 function Update-ContentWithAttachmentUrlMap {
@@ -165,6 +259,10 @@ param(
     [string]$MapPath = "$MigrationLogs\AttachmentUrlMap.json",
     [string]$OutputPath = "$MigrationLogs\ReplacedAttachmentLinks.json"
 )
+    if (-not (Get-Command -Name Get-HuduArticleLocalContent -ErrorAction SilentlyContinue)) {
+        . $PSScriptRoot\ArticleContentLocalCache.ps1
+    }
+
     if (-not $UrlMap) {
         $UrlMap = Get-AttachmentUrlMap -MapPath $MapPath
     }
@@ -174,29 +272,39 @@ param(
         return @()
     }
 
+    $UrlLookup = New-AttachmentUrlReplacementLookup -UrlMap $UrlMap
+
     if (-not $Articles) {
-        $Articles = @(Get-HuduArticles)
+        if ($MatchedArticles) {
+            $Articles = @($MatchedArticles)
+        } elseif (Test-Path -LiteralPath "$MigrationLogs\Articles.json" -PathType Leaf -ErrorAction SilentlyContinue) {
+            $Articles = @(Get-Content -LiteralPath "$MigrationLogs\Articles.json" -Raw | ConvertFrom-Json -Depth 100)
+        } else {
+            Write-Warning "No local article migration log was found. Refusing to use Hudu-returned article content for attachment link replacement."
+            return @()
+        }
     }
 
     $Results = foreach ($Article in $Articles) {
-        if ([string]::IsNullOrEmpty($Article.content)) {
+        $ArticleContent = Get-HuduArticleLocalContent -Article $Article
+        if ([string]::IsNullOrEmpty($ArticleContent)) {
             [pscustomobject]@{
                 Status       = 'skipped'
-                ArticleId    = $Article.id
+                ArticleId    = $Article.HuduID ?? $Article.id
                 ArticleName  = $Article.name
-                Reason       = 'empty content'
+                Reason       = "empty or missing local content at '$($Article.LocalContentPath)'"
                 Replacements = @()
             }
             continue
         }
 
-        $Updated = Update-ContentWithAttachmentUrlMap -Content $Article.content -UrlMap $UrlMap
+        $Updated = Update-ContentWithAttachmentUrlLookup -Content $ArticleContent -Lookup $UrlLookup
         if (-not $Updated.Changed) {
-            $UnresolvedAttachmentUrls = Get-ITGlueAttachmentUrls -Content $Article.content
+            $UnresolvedAttachmentUrls = Get-ITGlueAttachmentUrls -Content $ArticleContent
             if ($UnresolvedAttachmentUrls.Count -gt 0) {
                 [pscustomobject]@{
                     Status                   = 'unresolved'
-                    ArticleId                = $Article.id
+                    ArticleId                = $Article.HuduID ?? $Article.id
                     ArticleName              = $Article.name
                     Reason                   = 'attachment URLs found but no AttachmentUrlMap match'
                     UnresolvedAttachmentUrls = $UnresolvedAttachmentUrls
@@ -207,7 +315,7 @@ param(
 
             [pscustomobject]@{
                 Status       = 'clean'
-                ArticleId    = $Article.id
+                ArticleId    = $Article.HuduID ?? $Article.id
                 ArticleName  = $Article.name
                 Reason       = 'no attachment URLs found'
                 Replacements = @()
@@ -219,29 +327,31 @@ param(
 
         try {
             $UpdatedArticle = $null
-            if ($PSCmdlet.ShouldProcess("Article $($Article.id) '$($Article.name)'", "replace attachment links")) {
+            $ArticleId = $Article.HuduID ?? $Article.id
+            if ($PSCmdlet.ShouldProcess("Article $ArticleId '$($Article.name)'", "replace attachment links")) {
                 $SetArticleSplat = @{
-                    Id      = $Article.id
+                    Id      = $ArticleId
                     Content = $Updated.Content
                 }
                 if ($Article.name) { $SetArticleSplat.Name = $Article.name }
-                if ($Article.company_id) { $SetArticleSplat.CompanyId = $Article.company_id }
+                if ($Article.company.HuduID) { $SetArticleSplat.CompanyId = $Article.company.HuduID }
+                elseif ($Article.company_id) { $SetArticleSplat.CompanyId = $Article.company_id }
 
                 $UpdatedArticle = Set-HuduArticle @SetArticleSplat -ErrorAction Stop
             }
 
             [pscustomobject]@{
                 Status       = if ($WhatIfPreference) { 'whatif' } else { 'replaced' }
-                ArticleId    = $Article.id
+                ArticleId    = $Article.HuduID ?? $Article.id
                 ArticleName  = $Article.name
                 Replacements = $Updated.Replacements
-                UpdatedArticle = $UpdatedArticle
+                UpdatedArticle = $UpdatedArticle.article.id ?? $UpdatedArticle.id ?? ($Article.HuduID ?? $Article.id)
             }
         }
         catch {
             [pscustomobject]@{
                 Status       = 'failed'
-                ArticleId    = $Article.id
+                ArticleId    = $Article.HuduID ?? $Article.id
                 ArticleName  = $Article.name
                 Error        = $_.Exception.Message
                 Replacements = $Updated.Replacements
